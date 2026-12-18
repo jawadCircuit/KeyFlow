@@ -1,3 +1,7 @@
+// Release builds are a GUI-subsystem app, so launching keyflow.exe does not open a
+// black console window. Debug builds keep the console for `cargo run` diagnostics.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use eframe::egui;
 use parking_lot::RwLock;
 use std::ffi::OsStr;
@@ -264,34 +268,36 @@ fn send_text(text: &str) {
     }
 }
 
+/// Run/URL action: hand a NUL-terminated path to the shell. (`encode_wide()` does not add
+/// a terminator — without it ShellExecuteW reads past the buffer and usually fails.)
+fn shell_open(target: &str) -> isize {
+    let wide: Vec<u16> = OsStr::new(target).encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        shell_execute(PCWSTR::from_raw(wide.as_ptr()))
+    }
+}
+
+unsafe fn shell_execute(file: PCWSTR) -> isize {
+    unsafe {
+        ShellExecuteW(
+            HWND(std::ptr::null_mut()),
+            PCWSTR::null(),
+            file,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            1, // SW_SHOWNORMAL
+        )
+    }
+}
+
 fn execute_action(action: &RuleAction) {
     match action {
         RuleAction::Keys(combo) => send_chord(combo),
         RuleAction::Text(text) => send_text(text),
-        RuleAction::Run(prog) => {
-            let wide: Vec<u16> = OsStr::new(prog).encode_wide().collect();
-            unsafe {
-                ShellExecuteW(
-                    HWND(std::ptr::null_mut()),
-                    PCWSTR::null(),
-                    PCWSTR::from_raw(wide.as_ptr()),
-                    PCWSTR::null(),
-                    PCWSTR::null(),
-                    1,
-                );
-            }
-        }
-        RuleAction::Url(url) => {
-            let wide: Vec<u16> = OsStr::new(url).encode_wide().collect();
-            unsafe {
-                ShellExecuteW(
-                    HWND(std::ptr::null_mut()),
-                    PCWSTR::null(),
-                    PCWSTR::from_raw(wide.as_ptr()),
-                    PCWSTR::null(),
-                    PCWSTR::null(),
-                    1,
-                );
+        RuleAction::Run(target) | RuleAction::Url(target) => {
+            let rc = shell_open(target);
+            if rc <= 32 {
+                log_line(&format!("ShellExecuteW failed for {target:?} (code {rc})"));
             }
         }
         RuleAction::Toggle => {}
@@ -434,6 +440,20 @@ unsafe extern "system" {
 
 fn config_path() -> String {
     format!("{}keyflow.toml", exe_dir())
+}
+
+/// Append a line to `keyflow.log` next to the exe. Release builds have no console, so this
+/// is where startup and hook problems end up.
+fn log_line(msg: &str) {
+    use std::io::Write;
+    let path = format!("{}keyflow.log", exe_dir());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{secs}] {msg}");
+    }
 }
 
 fn load_rules() -> AppState {
@@ -648,10 +668,11 @@ impl HookCore {
     }
 }
 
-/// Tell the OS that every modifier the user is physically holding is up (synthetic key-up)
-/// and remember them so their real key-up is swallowed later. Must run before an action's
-/// keys are sent, otherwise held modifiers leak into the synthesized combination.
-fn release_held_modifiers(core: &mut HookCore) {
+/// Prepare the key-ups that tell the OS every physically held modifier is now up, and
+/// remember them so the real key-up is swallowed later. Run before an action's keys are
+/// sent, otherwise held modifiers leak into the synthesized combination. Returns the
+/// inputs to send *after* the hook lock has been dropped (sending input re-enters the hook).
+fn take_held_modifier_releases(core: &mut HookCore) -> Vec<INPUT> {
     const MODIFIER_KEYS: &[(u16, u16)] = &[
         (0xA0, M_SHIFT), (0xA1, M_SHIFT),
         (0xA2, M_CTRL), (0xA3, M_CTRL),
@@ -666,9 +687,7 @@ fn release_held_modifiers(core: &mut HookCore) {
             core.released |= bit;
         }
     }
-    if !ups.is_empty() {
-        send_input(&ups);
-    }
+    ups
 }
 
 /// Apply the hook state machine to one physical key event and carry out the result.
@@ -707,7 +726,10 @@ fn dispatch_key(vk: u16, down: bool) -> bool {
                     let action = rule.action.clone();
                     thread::spawn(move || execute_action(&action));
                 } else {
-                    release_held_modifiers(&mut HOOK_CORE.lock());
+                    let ups = take_held_modifier_releases(&mut HOOK_CORE.lock());
+                    if !ups.is_empty() {
+                        send_input(&ups);
+                    }
                     execute_action(&rule.action);
                     if matches!(rule.action, RuleAction::Toggle) {
                         let mut st = HOOK_STATE.write();
@@ -725,6 +747,22 @@ fn dispatch_key(vk: u16, down: bool) -> bool {
     swallow
 }
 
+/// Debug builds only: with `KEYFLOW_TEST_INJECTED=1` the hook stops ignoring synthesized
+/// keys (`LLKHF_INJECTED`), so the end-to-end behaviour can be tested with SendInput.
+/// Release builds always ignore injected input, which prevents feedback loops.
+#[cfg(debug_assertions)]
+fn test_accepts_injected() -> bool {
+    static FLAG: once_cell::sync::Lazy<bool> = once_cell::sync::Lazy::new(|| {
+        std::env::var_os("KEYFLOW_TEST_INJECTED").is_some_and(|v| v != "0")
+    });
+    *FLAG
+}
+
+#[cfg(not(debug_assertions))]
+fn test_accepts_injected() -> bool {
+    false
+}
+
 unsafe extern "system" fn low_level_keyboard_proc(
     code: i32,
     w_param: WPARAM,
@@ -732,11 +770,24 @@ unsafe extern "system" fn low_level_keyboard_proc(
 ) -> LRESULT {
     if code == HC_ACTION as i32 {
         let kbs = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
-        let injected = (kbs.flags.0 & 0x00000001) != 0; // LLKHF_INJECTED
-        if !injected {
-            let vk = kbs.vkCode as u16;
-            let down = w_param.0 == WM_KEYDOWN as usize || w_param.0 == WM_SYSKEYDOWN as usize;
-            if dispatch_key(vk, down) {
+        // KBDLLHOOKSTRUCT flags: 0x01 = LLKHF_EXTENDED (arrows, Delete, right Ctrl/Alt,
+        // Win, …), 0x10 = LLKHF_INJECTED. Do NOT confuse the two: using 0x01 here made the
+        // hook ignore every extended key — the Win key included — and accept synthesized
+        // non-extended keys as if they were physical.
+        let injected = (kbs.flags.0 & 0x00000010) != 0;
+        let vk = kbs.vkCode as u16;
+        let down = w_param.0 == WM_KEYDOWN as usize || w_param.0 == WM_SYSKEYDOWN as usize;
+        #[cfg(debug_assertions)]
+        if std::env::var_os("KEYFLOW_TEST_TRACE").is_some() {
+            eprintln!("hook vk=0x{vk:02X} down={down} injected={injected} accept_inj={}", test_accepts_injected());
+        }
+        if !injected || test_accepts_injected() {
+            let swallowed = dispatch_key(vk, down);
+            #[cfg(debug_assertions)]
+            if std::env::var_os("KEYFLOW_TEST_TRACE").is_some() {
+                eprintln!("  -> swallow={swallowed}");
+            }
+            if swallowed {
                 return LRESULT(1);
             }
         }
@@ -750,7 +801,9 @@ fn hook_thread() {
         let proc: HOOKPROC = Some(low_level_keyboard_proc);
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, proc, Some(hinst.into()), 0);
         if hook.is_err() {
-            eprintln!("Failed to install keyboard hook");
+            // Release builds have no console, so report failures in keyflow.log next to the exe.
+            let err = GetLastError().0;
+            log_line(&format!("Failed to install keyboard hook (Win32 error {err})"));
             return;
         }
         let hook = hook.unwrap();
@@ -1228,6 +1281,11 @@ fn egui_mods_to_mods(mods: &egui::Modifiers) -> u16 {
 // ---------------------------------------------------------------------------
 
 fn main() -> eframe::Result {
+    // Release builds have no console: keep panic messages in keyflow.log instead of losing them.
+    std::panic::set_hook(Box::new(|info| {
+        log_line(&format!("panic: {info}"));
+    }));
+
     // Remove keyflow.exe.old left behind by an earlier self-update.
     update::cleanup_old_exe();
 

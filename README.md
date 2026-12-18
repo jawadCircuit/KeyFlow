@@ -4,7 +4,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-edition%202024-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](#requirements)
-[![Status](https://img.shields.io/badge/status-beta%20%C2%B7%20v0.4.0-e0a020)](#known-limitations)
+[![Status](https://img.shields.io/badge/status-beta%20%C2%B7%20v0.5.0-e0a020)](#known-limitations)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 > **Beta.** KeyFlow is a working early build, not finished software. It changes how your keyboard behaves, so read [Known limitations](#known-limitations) before relying on it.
@@ -59,6 +59,8 @@ cargo build --release
 ```
 
 Copy `keyflow.exe` into a folder you can write to (for example `D:\Tools\KeyFlow\`) — that is where `keyflow.toml` will be created.
+
+Release builds are a GUI-subsystem executable, so launching `keyflow.exe` opens the KeyFlow window and **no console window**. Debug builds (`cargo run`) keep the console for diagnostics. Hook or startup errors in a release build are appended to `keyflow.log` next to the executable.
 
 ## Usage
 
@@ -133,7 +135,7 @@ action = "Toggle"       # pauses / resumes KeyFlow
 KeyFlow keeps itself up to date from this repository's GitHub releases.
 
 - **On startup** a worker thread asks `https://github.com/jawadCircuit/KeyFlow/releases/latest` for the newest release tag (it follows GitHub's redirect to `/releases/tag/<tag>`; no GitHub API key or account is involved, and nothing about you is sent — just a plain HTTPS GET). The request is made with Windows' built-in WinHTTP, so there are no extra network libraries or DLLs to ship.
-- **The button** in the header is small and quiet: it reads **Check for updates**, or **Checking…** while the request is in flight. When you're already current, hovering it says *You're on the latest version (v0.4.0)*.
+- **The button** in the header is small and quiet: it reads **Check for updates**, or **Checking…** while the request is in flight. When you're already current, hovering it says *You're on the latest version (v0.5.0)*.
 - **When a newer version exists** the button changes to **Update to vX.Y.Z** (with a **Notes** button beside it that opens the release page). Clicking it:
   1. downloads `keyflow.exe` from the release asset (with a live *Updating… 42 %* progress readout);
   2. sanity-checks that the download really is a Windows executable;
@@ -150,7 +152,7 @@ KeyFlow/
 │  ├─ main.rs      rule engine, Win-key-aware hook state machine, input synthesis, config,
 │  │               egui UI, unit tests (`cargo test`)
 │  └─ update.rs    self-updater: GitHub release check over WinHTTP, download, exe swap, restart
-├─ Cargo.toml      keyflow 0.4.0 · Rust 2024 · egui/eframe 0.31 · windows 0.59 · serde + toml · parking_lot · once_cell
+├─ Cargo.toml      keyflow 0.5.0 · Rust 2024 · egui/eframe 0.31 · windows 0.59 · serde + toml · parking_lot · once_cell
 ├─ LICENSE         MIT
 └─ README.md
 ```
@@ -183,6 +185,24 @@ KeyFlow runs in user mode and plays by Windows' rules — some things are simply
 - [x] Hook-driven hotkey capture so `Win+…` can be recorded in the UI
 - [x] Automatic update check with a one-click update button in the header
 - [ ] Clean up the compiler warnings and split `main.rs` into modules
+
+## Changelog
+
+### v0.5.0 — the "keys stopped working" fix
+
+- **No more console window.** Release builds are now marked as a Windows GUI application (`windows_subsystem = "windows"`), so double-clicking `keyflow.exe` only shows the KeyFlow window. Startup, hook and panic errors go to `keyflow.log` in the same folder instead of a terminal that isn't there.
+- **Fixed: `Win+…` shortcuts and every extended key were ignored.** The hook tested `KBDLLHOOKSTRUCT.flags & 0x01` for "injected input", but `0x01` is `LLKHF_EXTENDED` — `LLKHF_INJECTED` is `0x10`. As a result the hook silently dropped the Win key, arrows, Delete, right Ctrl/Alt and other extended keys, so `Win+` rules, many remaps and hotkey capture never fired. It now tests `0x10`, so synthesized keys are still ignored (no feedback loops) and real extended keys are handled.
+- **Fixed: `Run` and `URL` actions failed.** The target path/URL was handed to `ShellExecuteW` without a NUL terminator. It is now NUL-terminated, and failure codes are written to `keyflow.log`.
+- **Hardened modifier release.** Held modifiers are now released with `SendInput` only after the hook lock is dropped, so synthesized input can never re-enter the state machine while it is locked.
+- Verified end-to-end with the real executable: `Ctrl+F9 → Run` and `Win+X → Run` both fire, and `Keys` actions synthesize their chord. `cargo test`: 18 passing.
+
+### v0.4.0
+
+- One-click self-update from GitHub releases (WinHTTP, no extra crates), background check on startup.
+
+### v0.3.0
+
+- Remap shell-owned `Win+…` combinations; hook-driven hotkey capture; `Win+E`, `Win+R`, `Win+L` and `Win+Shift+S` work as triggers.
 
 ## Contributing
 
