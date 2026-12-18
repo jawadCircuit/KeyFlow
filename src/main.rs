@@ -11,6 +11,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod update;
+
 // ---------------------------------------------------------------------------
 //  Raw FFI for ShellExecuteW (avoids windows crate type issues)
 // ---------------------------------------------------------------------------
@@ -798,6 +800,80 @@ impl Default for KeyFlowApp {
 }
 
 impl KeyFlowApp {
+    /// Called once when the egui context exists: wire UI wake-ups for the updater and
+    /// silently check GitHub for a newer release in the background.
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        update::set_notify(move || ctx.request_repaint());
+        update::check_in_background();
+        Self::default()
+    }
+
+    /// The small update button. It quietly sits in the header as "Check for updates";
+    /// when a newer release exists it turns into "Update to vX.Y.Z" and one click
+    /// downloads, swaps the exe and restarts.
+    fn update_ui(ui: &mut egui::Ui, ctx: &egui::Context) {
+        let status = update::status();
+        match status {
+            update::UpdateStatus::Idle | update::UpdateStatus::UpToDate => {
+                let hint = match status {
+                    update::UpdateStatus::UpToDate => format!("You're on the latest version (v{})", update::APP_VERSION),
+                    _ => "Check GitHub for a newer KeyFlow release".to_string(),
+                };
+                if ui.small_button("Check for updates").on_hover_text(hint).clicked() {
+                    update::check_in_background();
+                }
+            }
+            update::UpdateStatus::Checking => {
+                ui.add_enabled(false, egui::Button::new("Checking…").small());
+            }
+            update::UpdateStatus::Available { version, download_url, page_url } => {
+                if ui
+                    .small_button(format!("Update to {version}"))
+                    .on_hover_text("Download the new version and restart KeyFlow")
+                    .clicked()
+                {
+                    update::install_in_background(version.clone(), download_url);
+                }
+                if ui
+                    .small_button("Notes")
+                    .on_hover_text(format!("Open the {version} release page: {page_url}"))
+                    .clicked()
+                {
+                    execute_action(&RuleAction::Url(page_url));
+                }
+            }
+            update::UpdateStatus::Downloading { version, done, total } => {
+                let text = if total > 0 {
+                    format!("Updating to {version}… {}%", done.saturating_mul(100) / total)
+                } else {
+                    format!("Updating to {version}…")
+                };
+                ui.label(egui::RichText::new(text).small());
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+            update::UpdateStatus::Installing => {
+                ui.label(egui::RichText::new("Restarting…").small());
+            }
+            update::UpdateStatus::Failed(err) => {
+                if ui
+                    .small_button("Retry update")
+                    .on_hover_text(format!("Update failed: {err}"))
+                    .clicked()
+                {
+                    update::check_in_background();
+                }
+                if ui
+                    .small_button("Releases")
+                    .on_hover_text("Open the GitHub releases page to download manually")
+                    .clicked()
+                {
+                    execute_action(&RuleAction::Url(update::RELEASES_PAGE_URL.to_string()));
+                }
+            }
+        }
+    }
+
     /// Ask the hook to grab the next key combination (Win combos included).
     fn begin_capture(&mut self, replace_idx: Option<usize>) {
         *CAPTURED.lock() = None;
@@ -851,6 +927,7 @@ impl KeyFlowApp {
                         s.enabled = !s.enabled;
                         save_rules(&s);
                     }
+                    KeyFlowApp::update_ui(ui, ctx);
                 });
             });
             ui.label("Browse real shortcuts by niche, then replace any of them with your own keys.");
@@ -1151,6 +1228,9 @@ fn egui_mods_to_mods(mods: &egui::Modifiers) -> u16 {
 // ---------------------------------------------------------------------------
 
 fn main() -> eframe::Result {
+    // Remove keyflow.exe.old left behind by an earlier self-update.
+    update::cleanup_old_exe();
+
     thread::spawn(move || {
         hook_thread();
     });
@@ -1161,7 +1241,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "KeyFlow",
         options,
-        Box::new(|_cc| Ok(Box::<KeyFlowApp>::default())),
+        Box::new(|cc| Ok(Box::new(KeyFlowApp::new(cc)))),
     )
 }
 
