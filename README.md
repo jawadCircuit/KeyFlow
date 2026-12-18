@@ -1,10 +1,10 @@
 # KeyFlow
 
-**A Windows keyboard shortcut remapper written in Rust.** Browse real shortcuts by category, replace any of them with a key combination of your own — or add brand-new hotkeys that type text, send key chords, open programs, launch URLs or pause KeyFlow itself.
+**A Windows keyboard shortcut remapper written in Rust.** Browse real shortcuts by category, replace any of them with a key combination of your own — **including the `Win+…` combinations Windows normally keeps for itself** — or add brand-new hotkeys that type text, send key chords, open programs, launch URLs or pause KeyFlow itself.
 
 [![Rust](https://img.shields.io/badge/Rust-edition%202024-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](#requirements)
-[![Status](https://img.shields.io/badge/status-beta%20%C2%B7%20v0.2.0-e0a020)](#known-limitations)
+[![Status](https://img.shields.io/badge/status-beta%20%C2%B7%20v0.3.0-e0a020)](#known-limitations)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 > **Beta.** KeyFlow is a working early build, not finished software. It changes how your keyboard behaves, so read [Known limitations](#known-limitations) before relying on it.
@@ -15,11 +15,14 @@
 
 Windows gives you no built-in way to remap a shortcut like *Win+E* or *Ctrl+T* to something you'd rather press. KeyFlow sits between your keyboard and Windows with a low-level keyboard hook (`WH_KEYBOARD_LL`): when you press one of **your** combinations, it swallows the event and performs the **action** you assigned instead.
 
+That includes shell-owned combinations such as `Win+E`, `Win+R`, `Win+D`, `Win+L` or `Win+Shift+S`. The trick is that KeyFlow holds the Win key back from Windows and only decides what to do when the next key — or the Win release — arrives, so Explorer never gets a chance to claim the combination first. Details in [How it works](#how-it-works).
+
 No drivers, no registry hacks, no background service. One executable and one `keyflow.toml` file.
 
 ## Features
 
-- **Replace shortcuts** — 105 real shortcuts across 9 categories (Windows, Explorer, Browser, VS Code, Office, Design, Terminal, Gaming, General), with instant search. Click **Replace**, press your new keys, done. **✕ Undo** restores the original.
+- **Replace shortcuts** — 105 real shortcuts across 9 categories (Windows, Explorer, Browser, VS Code, Office, Design, Terminal, Gaming, General), with instant search. Click **Replace**, press your new keys (Win combos included), done. **✕ Undo** restores the original.
+- **Windows-key combinations as triggers** — assign `Win+E`, `Win+R`, `Win+D`, `Win+L`, `Win+Shift+S`, `Win+Alt+R` … to anything you like. Any `Win+` combination you have *not* assigned still does exactly what Windows normally does, and tapping Win alone still opens the Start menu. If none of your rules use Win, KeyFlow never touches the Win key.
 - **Custom keys** — bind any combination to one of five actions:
 
   | Action | What happens when you press it |
@@ -59,33 +62,45 @@ Copy `keyflow.exe` into a folder you can write to (for example `D:\Tools\KeyFlow
 ## Usage
 
 1. **Start KeyFlow** (right-click → *Run as administrator* if you want it to work in admin windows).
-2. **Replace shortcuts** tab — pick a category, search if you like, hit **Replace** on a row, then press the combination you want to use instead. Press `Esc` to cancel. The row turns green and shows **✕ Undo**.
+2. **Replace shortcuts** tab — pick a category, search if you like, hit **Replace** on a row, then press the combination you want to use instead (for example `Win+E` or `Win+Shift+S`). Press `Esc` to cancel. The row turns green and shows **✕ Undo**.
 3. **Custom keys** tab — click **Click, then press keys**, press your combination, choose the action type, type the value (not needed for *Toggle*), then **+ Add hotkey**.
 4. **Pause / Resume** in the top-right toggles everything on and off.
+
+While a hotkey is being captured, the keys you press are swallowed — the combination is recorded and nothing else happens. Assigning `Win+E` does not open Explorer on the way, and assigning `Win+L` does not lock the PC.
 
 Example: add a custom hotkey `Ctrl+Alt+G` with action **URL** and value `https://github.com/jawadCircuit/KeyFlow` — pressing it now opens this page.
 
 ## How it works
 
 ```
-        keyboard
-           │
-           ▼
-  WH_KEYBOARD_LL hook  (dedicated thread, hook_thread)
-           │  key down + current modifiers  →  lookup in rules
-           ├── no match ──────────────────────────────► pass to Windows (CallNextHookEx)
-           └── match ─► swallow key ─► execute_action
-                                         ├─ Keys   → SendInput (modifiers down, key, key up, modifiers up)
-                                         ├─ Text   → SendInput with KEYEVENTF_UNICODE per character
-                                         ├─ Run    → ShellExecuteW(path)
-                                         ├─ Url    → ShellExecuteW(url)
-                                         └─ Toggle → flip `enabled`
+          keyboard
+             │
+             ▼
+  WH_KEYBOARD_LL hook (dedicated thread) ──► HookCore state machine (pure Rust, unit-tested)
+             │
+             ├─ Win down ──► held back (Windows is not told yet)
+             │     ├─ Win + key, rule matches ──► swallow key ──► release held modifiers ──► execute_action
+             │     ├─ Win + key, no rule ──────► replay Win down, let the key through (native Win+key)
+             │     └─ Win released alone ──────► replay a Win tap (Start menu opens)
+             │
+             ├─ other key, rule matches ──► swallow key ──► release held modifiers ──► execute_action
+             └─ anything else ────────────► pass to Windows (CallNextHookEx)
+
+  execute_action
+    ├─ Keys   → SendInput: modifier keys down, key, key up, modifiers up (with scan codes)
+    ├─ Text   → SendInput with KEYEVENTF_UNICODE per UTF-16 code unit
+    ├─ Run    → ShellExecuteW(path)   on a worker thread
+    ├─ Url    → ShellExecuteW(url)    on a worker thread
+    └─ Toggle → flip `enabled`
 ```
 
-- **Single source of truth** — `AppState { rules, enabled }` lives in an `Arc<RwLock<…>>` (`parking_lot`) shared by the hook thread and the egui UI, so edits apply instantly.
+- **Why `Win+E`, `Win+R`, `Win+L` … used to be impossible.** Windows hands those combinations to the shell the moment it sees the *Win key-down*. When the second key arrived at a low-level hook the shell had already been told "Win is down", so swallowing only that second key left the built-in action running. KeyFlow therefore never lets Windows see the Win key-down while a rule (or a capture) can use Win: the Win key is held back, and the hook decides what happens when the next key — or the Win release — arrives. A matching rule swallows the key and runs the action; no rule means the held Win-down is replayed just before the key passes, so the native shortcut still fires (Windows matches registered `Win+` hotkeys no matter what order the modifiers arrived in). Everything other than the Win key passes through untouched, and without Win rules the Win key is never held at all.
+- **Clean modifiers before an action.** Modifiers you are still holding when a rule fires are released with a synthetic key-up before the action's keys are sent, so `Alt+F9 → Ctrl+T` reaches the app as `Ctrl+T`, not `Alt+Ctrl+T`. The physical key-up of such a modifier is swallowed (the OS already saw it go up). KeyFlow matches rules against the modifiers it tracks physically, so keeping the modifier held still triggers the rule again.
+- **Capture goes through the hook.** *Replace* and *Click, then press keys* ask the hook for the next combination instead of reading egui key events — egui never reports the Win key on Windows. `Esc` cancels. (A fallback that reads egui key events only exists for the case where the hook could not be installed.)
+- **Single source of truth** — `AppState { rules, enabled }` lives in an `Arc<RwLock<…>>` (`parking_lot`) shared by the hook thread and the egui UI, so edits apply instantly. Rules are cloned out before an action runs, so the hook callback never blocks on a lock held by the UI.
 - **Combo strings** accept `Ctrl`/`Control`, `Alt`, `Shift`, `Win`/`Super`/`Meta`, `A–Z`, `0–9`, `F1–F24` and named keys (`Space`, `Enter`, `Tab`, `Esc`, `Backspace`, arrows, `Home`, `End`, `PgUp`, `PgDn`, `Insert`, `Delete`, `PrintScreen`, `Plus`/`Equal`, `Minus`, `Comma`, `Period`/`Dot`, `Slash`, `Backslash`, `Semicolon`, `Quote`, `Backquote`/`Grave`, `LBracket`, `RBracket`, `CapsLock`, `NumLock`, `ScrollLock`, `Pause`).
-- **Matching is exact** — a rule fires only when the currently held modifiers equal the rule's modifiers (e.g. a rule on `Ctrl+K` won't fire on `Ctrl+Shift+K`).
-- **The GUI** is [egui/eframe](https://github.com/emilk/egui) 0.31; key capture for the *Replace* / *Add hotkey* buttons reads egui key events and converts them to Windows virtual-key codes.
+- **Matching is exact** — a rule fires only when the currently held modifiers equal the rule's modifiers (e.g. a rule on `Ctrl+K` won't fire on `Ctrl+Shift+K`, and a rule on `Win+E` won't fire on `Win+Shift+E`).
+- **The GUI** is [egui/eframe](https://github.com/emilk/egui) 0.31. The `HookCore` state machine has no Win32 dependencies, so `cargo test` covers the Win-key buffering, replay, capture and modifier-release logic.
 
 ### Configuration file
 
@@ -117,8 +132,9 @@ action = "Toggle"       # pauses / resumes KeyFlow
 ```
 KeyFlow/
 ├─ src/
-│  └─ main.rs      the whole app (~880 lines): rule engine, Win32 hook, input synthesis, config, egui UI
-├─ Cargo.toml      keyflow 0.2.0 · Rust 2024 · egui/eframe 0.31 · windows 0.59 · serde + toml · parking_lot · once_cell
+│  └─ main.rs      the whole app (~1,300 lines): rule engine, Win-key-aware hook state machine,
+│                  input synthesis, config, egui UI, unit tests (`cargo test`)
+├─ Cargo.toml      keyflow 0.3.0 · Rust 2024 · egui/eframe 0.31 · windows 0.59 · serde + toml · parking_lot · once_cell
 ├─ LICENSE         MIT
 └─ README.md
 ```
@@ -127,8 +143,10 @@ KeyFlow/
 
 KeyFlow runs in user mode and plays by Windows' rules — some things are simply out of reach:
 
-- **`Ctrl+Alt+Del` cannot be intercepted.** It is a Secure Attention Sequence handled by the kernel; no user-mode tool can hook it.
-- **Some `Win+` combinations are reserved by the shell** (`Win+L`, and partially others) and may not be replaceable.
+- **`Ctrl+Alt+Del` cannot be intercepted or assigned.** It is the Secure Attention Sequence, handled by the kernel below every user-mode hook, so KeyFlow never sees it: it can be neither a trigger nor something an action sends.
+- **`Win+L` works as a trigger, not as an action.** KeyFlow can take `Win+L` over as a trigger — pressing it runs your rule instead of locking the PC. But an action that *sends* `Win+L`, or any key pressed while KeyFlow is paused, reaches Windows unchanged, so Windows locks the PC. Other shell combinations used as action keys (`Win+E`, `Win+D` …) likewise do what Windows normally does.
+- **Win key timing while Win rules exist.** While at least one rule uses Win, the Win key-down is held back until the next key arrives or until you release it; a single Win press still opens Start (the tap is replayed when you let go). If no rule uses Win, the key is never held. Pausing KeyFlow hands it straight back to Windows.
+- **A few system combinations are handled below user mode** and cannot be blocked by any hook, `Ctrl+Alt+Del` being the one that matters in practice.
 - **Elevated windows** ignore hooks from a non-elevated process — run KeyFlow as administrator to remap there.
 - **Games and apps that read raw input** may not respond to synthesized keys, because `SendInput` does not produce raw-input device events.
 - **Exact modifier matching** — the trigger fires only when the held modifiers match the rule exactly.
@@ -144,6 +162,8 @@ KeyFlow runs in user mode and plays by Windows' rules — some things are simply
 - [ ] Import / export of rule sets
 - [ ] Start with Windows option
 - [ ] Signed release builds and an installer
+- [x] Remap shell-owned `Win+…` combinations (Win key held back, replayed natively when no rule matches)
+- [x] Hook-driven hotkey capture so `Win+…` can be recorded in the UI
 - [ ] Clean up the compiler warnings and split `main.rs` into modules
 
 ## Contributing

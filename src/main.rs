@@ -3,6 +3,7 @@ use parking_lot::RwLock;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
@@ -43,7 +44,7 @@ enum RuleAction {
     Toggle,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
 struct Rule {
     vk: u16,
     mods: u16,
@@ -168,33 +169,60 @@ fn send_input(inputs: &[INPUT]) {
     }
 }
 
-fn send_chord(combo: &str) {
-    if let Some((vk, mods)) = parse_combo(combo) {
-        let mut inputs: Vec<INPUT> = Vec::new();
-        let mut key = |v: u16, up: bool| {
-            let mut ki = KEYBDINPUT {
-                wVk: VIRTUAL_KEY(v),
-                wScan: 0,
-                dwFlags: if up { KEYBD_EVENT_FLAGS(0x0002) } else { KEYBD_EVENT_FLAGS(0) },
+/// Virtual keys that are "extended" (E0-prefixed on the wire). Without KEYEVENTF_EXTENDEDKEY
+/// they would be interpreted as their numpad twins, so arrows, Delete, right Ctrl, Win etc.
+/// need the flag when synthesized.
+fn is_extended_vk(vk: u16) -> bool {
+    matches!(vk, 0x21..=0x28 | 0x2C..=0x2E | 0x5B..=0x5D | 0x6F | 0x90 | 0xA3 | 0xA5)
+}
+
+/// One keyboard event for SendInput, with the scan code derived from the virtual key.
+fn key_input(vk: u16, up: bool) -> INPUT {
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+    let mut flags: u32 = 0;
+    if up { flags |= 0x0002; }                 // KEYEVENTF_KEYUP
+    if is_extended_vk(vk) { flags |= 0x0001; } // KEYEVENTF_EXTENDEDKEY
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: KEYBD_EVENT_FLAGS(flags),
                 dwExtraInfo: 0,
                 time: 0,
-            };
-            let mut i = INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 { ki },
-            };
-            inputs.push(i);
-        };
-        if mods & M_CTRL != 0 { key(0x11, false); }
-        if mods & M_ALT != 0 { key(0x12, false); }
-        if mods & M_SHIFT != 0 { key(0x10, false); }
-        if mods & M_WIN != 0 { key(0x5B, false); }
-        key(vk, false);
-        key(vk, true);
-        if mods & M_WIN != 0 { key(0x5B, true); }
-        if mods & M_SHIFT != 0 { key(0x10, true); }
-        if mods & M_ALT != 0 { key(0x12, true); }
-        if mods & M_CTRL != 0 { key(0x11, true); }
+            },
+        },
+    }
+}
+
+fn send_key(vk: u16, up: bool) {
+    send_input(&[key_input(vk, up)]);
+}
+
+/// Tap a key (down + up) as one atomic batch.
+fn tap_key(vk: u16) {
+    send_input(&[key_input(vk, false), key_input(vk, true)]);
+}
+
+fn send_chord(combo: &str) {
+    if let Some((vk, mods)) = parse_combo(combo) {
+        // Explicit left-hand modifier keys, all with scan codes — the most compatible synthesis.
+        let held: Vec<u16> = [
+            (M_CTRL, VK_LCONTROL.0),
+            (M_ALT, VK_LMENU.0),
+            (M_SHIFT, VK_LSHIFT.0),
+            (M_WIN, VK_LWIN.0),
+        ]
+        .into_iter()
+        .filter(|(m, _)| mods & m != 0)
+        .map(|(_, v)| v)
+        .collect();
+        let mut inputs: Vec<INPUT> = Vec::new();
+        for &m in &held { inputs.push(key_input(m, false)); }
+        inputs.push(key_input(vk, false));
+        inputs.push(key_input(vk, true));
+        for &m in held.iter().rev() { inputs.push(key_input(m, true)); }
         send_input(&inputs);
     }
 }
@@ -204,43 +232,28 @@ fn send_text(text: &str) {
     for c in text.chars() {
         match c {
             '\n' | '\r' => {
-                let mut ki = KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0x0D),
-                    wScan: 0,
-                    dwFlags: KEYBD_EVENT_FLAGS(0),
-                    dwExtraInfo: 0,
-                    time: 0,
-                };
-                let mut d = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } };
-                let mut u = d.clone();
-                u.Anonymous.ki.dwFlags = KEYBD_EVENT_FLAGS(0x0002);
-                inputs.push(d); inputs.push(u);
+                inputs.push(key_input(VK_RETURN.0, false));
+                inputs.push(key_input(VK_RETURN.0, true));
             }
             '\t' => {
-                let mut ki = KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0x09),
-                    wScan: 0,
-                    dwFlags: KEYBD_EVENT_FLAGS(0),
-                    dwExtraInfo: 0,
-                    time: 0,
-                };
-                let mut d = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } };
-                let mut u = d.clone();
-                u.Anonymous.ki.dwFlags = KEYBD_EVENT_FLAGS(0x0002);
-                inputs.push(d); inputs.push(u);
+                inputs.push(key_input(VK_TAB.0, false));
+                inputs.push(key_input(VK_TAB.0, true));
             }
             _ => {
-                let mut ki = KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0),
-                    wScan: c as u16,
-                    dwFlags: KEYBD_EVENT_FLAGS(0x0004),
-                    dwExtraInfo: 0,
-                    time: 0,
-                };
-                let mut d = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } };
-                let mut u = d.clone();
-                u.Anonymous.ki.dwFlags = KEYBD_EVENT_FLAGS(0x0004 | 0x0002);
-                inputs.push(d); inputs.push(u);
+                // KEYEVENTF_UNICODE packets: wScan carries one UTF-16 code unit, wVk is 0.
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    let down = KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: *unit,
+                        dwFlags: KEYBD_EVENT_FLAGS(0x0004),
+                        dwExtraInfo: 0,
+                        time: 0,
+                    };
+                    let up = KEYBDINPUT { dwFlags: KEYBD_EVENT_FLAGS(0x0004 | 0x0002), ..down };
+                    inputs.push(INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: down } });
+                    inputs.push(INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: up } });
+                }
             }
         }
     }
@@ -450,8 +463,265 @@ fn find_rule_by_action(rules: &[Rule], action: &RuleAction) -> Option<usize> {
 // ---------------------------------------------------------------------------
 //  Keyboard hook (WH_KEYBOARD_LL)
 // ---------------------------------------------------------------------------
+//
+//  Why the obvious approach fails for Win+E, Win+R, Win+L, Win+D …:
+//  Windows lets the shell own those combinations the moment it sees the *Win
+//  key-down*. By the time the second key reaches a low-level hook the shell has
+//  already been told "Win is down", so swallowing just that second key does not
+//  stop the built-in action. The hook therefore never lets Windows see the Win
+//  key-down in the first place:
+//
+//    Win down              → held back (swallowed) while any rule or capture can use Win
+//    Win down + key        → rule matches: swallow the key, run the rule. No rule:
+//                            replay the held Win-down and let the key through, so the
+//                            native Win+key still works.
+//    Win down + Win up     → nothing was pressed in between: replay a Win tap so the
+//                            Start menu still opens.
+//
+//  Modifiers the user is physically holding are released with a synthetic key-up
+//  before an action's keys are sent, so a trigger like Alt+F9 replaced by Ctrl+T
+//  does not reach the app as Alt+Ctrl+T. The physical key-up of such a modifier is
+//  swallowed, because the OS has already been told it is up.
 
 type HookState = Arc<RwLock<AppState>>;
+
+static HOOK_STATE: once_cell::sync::Lazy<HookState> = once_cell::sync::Lazy::new(|| {
+    Arc::new(RwLock::new(load_rules()))
+});
+
+/// Set while the UI waits for the user to press a new hotkey. The hook then records the
+/// next non-modifier key (plus the tracked modifiers) instead of running rules, which is
+/// the only way to capture Win+… combinations that egui never reports.
+static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Result of a capture: `Some((vk, mods))`; `vk == 0` means the user pressed Esc.
+static CAPTURED: once_cell::sync::Lazy<parking_lot::Mutex<Option<(u16, u16)>>> =
+    once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(None));
+
+static HOOK_CORE: once_cell::sync::Lazy<parking_lot::Mutex<HookCore>> =
+    once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(HookCore::default()));
+
+/// Modifier family (M_*) a physical modifier key belongs to.
+fn mod_bit(vk: u16) -> Option<u16> {
+    match vk {
+        0xA0 | 0xA1 => Some(M_SHIFT),      // LShift / RShift
+        0xA2 | 0xA3 => Some(M_CTRL),       // LCtrl / RCtrl
+        0xA4 | 0xA5 => Some(M_ALT),        // LAlt / RAlt
+        0x5B | 0x5C => Some(M_WIN),        // LWin / RWin
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum WinBuf {
+    /// No Win key is being held back.
+    #[default]
+    None,
+    /// A Win key-down is held back; the OS has not seen it yet.
+    Buffered(u16),
+    /// A Win key-down was held back and never given to the OS, so its key-up must be swallowed.
+    Consumed,
+}
+
+/// What the dispatcher should do after one physical key event.
+#[derive(Debug, PartialEq)]
+enum Action {
+    /// Let the key through.
+    Pass,
+    /// Swallow the key.
+    Swallow,
+    /// Inject Win down, then let the current key through (native Win+key).
+    PassWithWinDown(u16),
+    /// Inject a Win tap and swallow the current key (Win pressed and released alone).
+    TapWin(u16),
+    /// Run this rule, then swallow the current key.
+    Fire(Rule),
+    /// Capture finished with (vk, mods); vk == 0 means cancelled.
+    Captured(u16, u16),
+}
+
+/// Immutable snapshot the state machine needs; rules are cloned out so no lock is held
+/// while an action runs.
+struct HookInput<'a> {
+    enabled: bool,
+    capture: bool,
+    rules: &'a [Rule],
+}
+
+impl HookInput<'_> {
+    fn wants_win(&self) -> bool {
+        self.capture
+            || self.rules.iter().any(|r| {
+                r.mods & M_WIN != 0 && (self.enabled || matches!(r.action, RuleAction::Toggle))
+            })
+    }
+}
+
+#[derive(Default)]
+struct HookCore {
+    /// Modifiers physically held, as seen by the hook (independent of what the OS was told).
+    mods: u16,
+    win: WinBuf,
+    /// Modifier families the OS was told are up; their physical key-up must be swallowed.
+    released: u16,
+}
+
+impl HookCore {
+    fn on_key(&mut self, vk: u16, down: bool, inp: &HookInput) -> Vec<Action> {
+        if let Some(bit) = mod_bit(vk) {
+            let was_released = self.released & bit != 0;
+            if !down {
+                self.released &= !bit;
+            }
+            if bit == M_WIN {
+                return self.on_win(vk, down, was_released, inp);
+            }
+            // A modifier arriving while Win is held back (Win+Shift+S, Win+Ctrl+D …) just
+            // passes through: Win stays hidden until the next regular key decides whether
+            // the combination is remapped. Windows matches registered Win hotkeys regardless
+            // of the order the modifiers arrive in, so flushing Win lazily is still native.
+            if down {
+                self.mods |= bit;
+                vec![Action::Pass]
+            } else {
+                self.mods &= !bit;
+                vec![if was_released { Action::Swallow } else { Action::Pass }]
+            }
+        } else if !down {
+            vec![Action::Pass]
+        } else {
+            self.on_regular(vk, inp)
+        }
+    }
+
+    fn on_win(&mut self, vk: u16, down: bool, was_released: bool, inp: &HookInput) -> Vec<Action> {
+        if down {
+            self.mods |= M_WIN;
+            if inp.wants_win() {
+                if self.win == WinBuf::None {
+                    self.win = WinBuf::Buffered(vk);
+                }
+                vec![Action::Swallow]
+            } else {
+                vec![Action::Pass]
+            }
+        } else {
+            self.mods &= !M_WIN;
+            match std::mem::take(&mut self.win) {
+                WinBuf::Buffered(w) if !was_released => vec![Action::TapWin(w)],
+                WinBuf::Buffered(_) | WinBuf::Consumed => vec![Action::Swallow],
+                WinBuf::None => vec![if was_released { Action::Swallow } else { Action::Pass }],
+            }
+        }
+    }
+
+    fn on_regular(&mut self, vk: u16, inp: &HookInput) -> Vec<Action> {
+        let mods = self.mods;
+        if inp.capture {
+            self.hold_win_back();
+            return if vk == VK_ESCAPE.0 {
+                vec![Action::Captured(0, 0)]
+            } else {
+                vec![Action::Captured(vk, mods)]
+            };
+        }
+        if let Some(rule) = inp.rules.iter().find(|r| r.vk == vk && r.mods == mods) {
+            if inp.enabled || matches!(rule.action, RuleAction::Toggle) {
+                self.hold_win_back();
+                return vec![Action::Fire(rule.clone())];
+            }
+        }
+        match std::mem::take(&mut self.win) {
+            WinBuf::Buffered(w) => vec![Action::PassWithWinDown(w)],
+            _ => vec![Action::Pass],
+        }
+    }
+
+    /// A rule fired (or a capture finished) while Win was held back: the shell must never
+    /// see a Win key-up for a Win key-down it never received.
+    fn hold_win_back(&mut self) {
+        if let WinBuf::Buffered(_) = self.win {
+            self.win = WinBuf::Consumed;
+        }
+    }
+}
+
+/// Tell the OS that every modifier the user is physically holding is up (synthetic key-up)
+/// and remember them so their real key-up is swallowed later. Must run before an action's
+/// keys are sent, otherwise held modifiers leak into the synthesized combination.
+fn release_held_modifiers(core: &mut HookCore) {
+    const MODIFIER_KEYS: &[(u16, u16)] = &[
+        (0xA0, M_SHIFT), (0xA1, M_SHIFT),
+        (0xA2, M_CTRL), (0xA3, M_CTRL),
+        (0xA4, M_ALT), (0xA5, M_ALT),
+        (0x5B, M_WIN), (0x5C, M_WIN),
+    ];
+    let mut ups = Vec::new();
+    for &(vk, bit) in MODIFIER_KEYS {
+        let is_down = unsafe { (GetAsyncKeyState(vk as i32) as u16) & 0x8000 != 0 };
+        if is_down {
+            ups.push(key_input(vk, true));
+            core.released |= bit;
+        }
+    }
+    if !ups.is_empty() {
+        send_input(&ups);
+    }
+}
+
+/// Apply the hook state machine to one physical key event and carry out the result.
+/// Returns true when the event must be swallowed.
+fn dispatch_key(vk: u16, down: bool) -> bool {
+    let actions = {
+        let mut core = HOOK_CORE.lock();
+        let st = HOOK_STATE.read();
+        let inp = HookInput {
+            enabled: st.enabled,
+            capture: CAPTURE_ACTIVE.load(Ordering::SeqCst),
+            rules: &st.rules,
+        };
+        core.on_key(vk, down, &inp)
+    }; // core and the state lock are released before anything is executed
+
+    let mut swallow = false;
+    for action in actions {
+        match action {
+            Action::Pass => swallow = false,
+            Action::Swallow => swallow = true,
+            Action::PassWithWinDown(w) => {
+                send_key(w, false);
+                swallow = false;
+            }
+            Action::TapWin(w) => {
+                tap_key(w);
+                swallow = true;
+            }
+            Action::Fire(rule) => {
+                // Launching programs / URLs can take a while (DDE, slow installs …). Windows
+                // silently removes low-level hooks whose callback blocks for too long, so
+                // those two actions run on a worker thread; key injection stays inline to
+                // keep the order of synthesized input deterministic.
+                if matches!(rule.action, RuleAction::Run(_) | RuleAction::Url(_)) {
+                    let action = rule.action.clone();
+                    thread::spawn(move || execute_action(&action));
+                } else {
+                    release_held_modifiers(&mut HOOK_CORE.lock());
+                    execute_action(&rule.action);
+                    if matches!(rule.action, RuleAction::Toggle) {
+                        let mut st = HOOK_STATE.write();
+                        st.enabled = !st.enabled;
+                    }
+                }
+                swallow = true;
+            }
+            Action::Captured(vk, mods) => {
+                *CAPTURED.lock() = Some((vk, mods));
+                swallow = true;
+            }
+        }
+    }
+    swallow
+}
 
 unsafe extern "system" fn low_level_keyboard_proc(
     code: i32,
@@ -459,39 +729,18 @@ unsafe extern "system" fn low_level_keyboard_proc(
     l_param: LPARAM,
 ) -> LRESULT {
     if code == HC_ACTION as i32 {
-        let vk;
-        let injected;
-        unsafe {
-            let kbs = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
-            vk = kbs.vkCode as u16;
-            injected = (kbs.flags.0 & 0x00000001) != 0;
-        }
+        let kbs = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
+        let injected = (kbs.flags.0 & 0x00000001) != 0; // LLKHF_INJECTED
         if !injected {
-            let mods = current_mods();
+            let vk = kbs.vkCode as u16;
             let down = w_param.0 == WM_KEYDOWN as usize || w_param.0 == WM_SYSKEYDOWN as usize;
-            if down {
-                let state = HOOK_STATE.read();
-                if let Some(idx) = find_rule_for(&state.rules, vk, mods) {
-                    let rule = state.rules[idx].clone();
-                    if state.enabled || matches!(rule.action, RuleAction::Toggle) {
-                        drop(state);
-                        execute_action(&rule.action);
-                        if matches!(rule.action, RuleAction::Toggle) {
-                            let mut st = HOOK_STATE.write();
-                            st.enabled = !st.enabled;
-                        }
-                        return LRESULT(1);
-                    }
-                }
+            if dispatch_key(vk, down) {
+                return LRESULT(1);
             }
         }
     }
     unsafe { CallNextHookEx(None, code, w_param, l_param) }
 }
-
-static HOOK_STATE: once_cell::sync::Lazy<HookState> = once_cell::sync::Lazy::new(|| {
-    Arc::new(RwLock::new(load_rules()))
-});
 
 fn hook_thread() {
     unsafe {
@@ -523,7 +772,6 @@ struct KeyFlowApp {
     tab: usize,
     cat_sel: usize,
     search: String,
-    scroll_offset: f32,
     capturing: bool,
     replace_idx: Option<usize>,
     hotkey_vk: u16,
@@ -539,7 +787,6 @@ impl Default for KeyFlowApp {
             tab: 0,
             cat_sel: 0,
             search: String::new(),
-            scroll_offset: 0.0,
             capturing: false,
             replace_idx: None,
             hotkey_vk: 0,
@@ -547,6 +794,46 @@ impl Default for KeyFlowApp {
             custom_type: 0,
             custom_value: String::new(),
         }
+    }
+}
+
+impl KeyFlowApp {
+    /// Ask the hook to grab the next key combination (Win combos included).
+    fn begin_capture(&mut self, replace_idx: Option<usize>) {
+        *CAPTURED.lock() = None;
+        CAPTURE_ACTIVE.store(true, Ordering::SeqCst);
+        self.capturing = true;
+        self.replace_idx = replace_idx;
+    }
+
+    /// Stop listening for a hotkey; nothing is applied.
+    fn stop_capture(&mut self) {
+        CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
+        *CAPTURED.lock() = None;
+        self.capturing = false;
+        self.replace_idx = None;
+    }
+
+    /// A complete combination arrived (vk == 0 means Esc): use it for the pending
+    /// replace or custom-hotkey capture, then stop listening.
+    fn finish_capture(&mut self, vk: u16, mods: u16) {
+        if vk == 0 {
+            self.stop_capture();
+            return;
+        }
+        if let Some(ci) = self.replace_idx {
+            let target_action = RuleAction::Keys(CATALOG[ci].2.to_string());
+            let mut st = HOOK_STATE.write();
+            if let Some(idx) = find_rule_for(&st.rules, vk, mods) {
+                st.rules.remove(idx);
+            }
+            st.rules.push(Rule { vk, mods, action: target_action });
+            save_rules(&st);
+        } else {
+            self.hotkey_vk = vk;
+            self.hotkey_mods = mods;
+        }
+        self.stop_capture();
     }
 }
 
@@ -643,11 +930,10 @@ impl KeyFlowApp {
                                     save_rules(&st);
                                 }
                                 ui.label(egui::RichText::new("Replaced").color(egui::Color32::GREEN));
-                            } else {
-                                if ui.button("Replace").clicked() {
-                                    self.capturing = true;
-                                    self.replace_idx = Some(ci);
-                                }
+                            } else if self.capturing && self.replace_idx == Some(ci) {
+                                ui.label(egui::RichText::new("Press new combo… (Esc cancels)").strong());
+                            } else if ui.button("Replace").clicked() {
+                                self.begin_capture(Some(ci));
                             }
                         });
                     });
@@ -656,11 +942,15 @@ impl KeyFlowApp {
             });
 
         ui.separator();
-        ui.label(if self.state.read().enabled {
-            "Pick a shortcut → Replace → press your new keys"
+        if self.capturing && self.replace_idx.is_some() {
+            ui.label(egui::RichText::new("Press your new key combination now — Esc cancels.").strong());
         } else {
-            "Paused"
-        });
+            ui.label(if self.state.read().enabled {
+                "Pick a shortcut → Replace → press your new keys"
+            } else {
+                "Paused"
+            });
+        }
     }
 
     fn draw_custom_tab(&mut self, ui: &mut egui::Ui) {
@@ -704,8 +994,8 @@ impl KeyFlowApp {
 
             ui.horizontal(|ui| {
                 ui.label("Hotkey:");
-                if self.capturing {
-                    ui.label(egui::RichText::new("Press your key combination…").strong());
+                if self.capturing && self.replace_idx.is_none() {
+                    ui.label(egui::RichText::new("Press your key combination… (Esc cancels)").strong());
                 } else {
                     let label = if self.hotkey_vk != 0 {
                         combo_to_string(self.hotkey_vk, self.hotkey_mods)
@@ -713,7 +1003,7 @@ impl KeyFlowApp {
                         "Click, then press keys".to_string()
                     };
                     if ui.button(&label).clicked() {
-                        self.capturing = true;
+                        self.begin_capture(None);
                     }
                 }
             });
@@ -772,40 +1062,38 @@ impl eframe::App for KeyFlowApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ui(ctx, _frame);
 
-        // Handle key capture via egui input
+        if !self.capturing {
+            return;
+        }
+
+        // Primary path: the keyboard hook swallows the pressed combination (Win+… included)
+        // and leaves the result here. Poll for it while capturing.
+        if let Some((vk, mods)) = CAPTURED.lock().take() {
+            self.finish_capture(vk, mods);
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(30));
+
+        // Fallback path: only reached when the hook is not installed. With a working hook,
+        // captured keys never reach egui (Win is not even reported in egui modifiers on
+        // Windows), so the hook result above always wins.
         ctx.input(|i| {
             for event in &i.events {
-                match event {
-                    egui::Event::Key { key, pressed, modifiers, .. } if *pressed => {
-                        if self.capturing {
-                            if *key == egui::Key::Escape {
-                                self.capturing = false;
-                                self.replace_idx = None;
-                            } else {
-                                let vk = egui_key_to_vk(*key);
-                                let mods = egui_mods_to_mods(modifiers);
-                                if vk != 0 && !is_modifier_vk(vk) {
-                                    if let Some(ci) = self.replace_idx {
-                                        let original_combo = CATALOG[ci].2.to_string();
-                                        let target_action = RuleAction::Keys(original_combo);
-                                        let mut st = HOOK_STATE.write();
-                                        if let Some(idx) = find_rule_for(&st.rules, vk, mods) {
-                                            st.rules.remove(idx);
-                                        }
-                                        st.rules.push(Rule { vk, mods, action: target_action });
-                                        save_rules(&st);
-                                        self.capturing = false;
-                                        self.replace_idx = None;
-                                    } else {
-                                        self.hotkey_vk = vk;
-                                        self.hotkey_mods = mods;
-                                        self.capturing = false;
-                                    }
-                                }
-                            }
-                        }
+                if !self.capturing {
+                    break;
+                }
+                if let egui::Event::Key { key, pressed: true, modifiers, .. } = event {
+                    if *key == egui::Key::Escape {
+                        self.stop_capture();
+                        break;
                     }
-                    _ => {}
+                    let vk = egui_key_to_vk(*key);
+                    // egui-winit never sets a Win modifier on Windows, so read it from the OS.
+                    let mods = egui_mods_to_mods(modifiers) | (current_mods() & M_WIN);
+                    if vk != 0 && !is_modifier_vk(vk) {
+                        self.finish_capture(vk, mods);
+                        break;
+                    }
                 }
             }
         });
@@ -848,12 +1136,13 @@ fn egui_key_to_vk(key: egui::Key) -> u16 {
     }
 }
 
+/// Fallback capture only: egui does not represent the Win key in its modifiers on Windows,
+/// so the caller adds it from `current_mods()`.
 fn egui_mods_to_mods(mods: &egui::Modifiers) -> u16 {
     let mut m = 0;
     if mods.ctrl { m |= M_CTRL; }
     if mods.alt { m |= M_ALT; }
     if mods.shift { m |= M_SHIFT; }
-    if mods.mac_cmd { m |= M_WIN; }
     m
 }
 
@@ -874,4 +1163,248 @@ fn main() -> eframe::Result {
         options,
         Box::new(|_cc| Ok(Box::<KeyFlowApp>::default())),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LWIN: u16 = 0x5B;
+    const LSHIFT: u16 = 0xA0;
+    const LCTRL: u16 = 0xA2;
+    const LALT: u16 = 0xA4;
+    const ESC: u16 = 0x1B;
+    const E: u16 = 0x45;
+    const L: u16 = 0x4C;
+    const P: u16 = 0x50;
+    const R: u16 = 0x52;
+    const S: u16 = 0x53;
+    const X: u16 = 0x58;
+
+    fn rule(mods: u16, vk: u16, action: RuleAction) -> Rule {
+        Rule { vk, mods, action }
+    }
+
+    fn keys(combo: &str) -> RuleAction {
+        RuleAction::Keys(combo.to_string())
+    }
+
+    fn inp(rules: &[Rule], enabled: bool, capture: bool) -> HookInput<'_> {
+        HookInput { enabled, capture, rules }
+    }
+
+    fn run(core: &mut HookCore, i: &HookInput, events: &[(u16, bool)]) -> Vec<Vec<Action>> {
+        events.iter().map(|&(vk, down)| core.on_key(vk, down, i)).collect()
+    }
+
+    #[test]
+    fn win_e_is_taken_over_and_never_reaches_the_shell() {
+        let rules = vec![rule(M_WIN, E, keys("Ctrl+E"))];
+        let i = inp(&rules, true, false);
+        let mut c = HookCore::default();
+        let got = run(&mut c, &i, &[(LWIN, true), (E, true), (E, false), (LWIN, false)]);
+        assert_eq!(got, vec![
+            vec![Action::Swallow],
+            vec![Action::Fire(rules[0].clone())],
+            vec![Action::Pass],
+            vec![Action::Swallow],
+        ]);
+        assert_eq!((c.mods, c.win, c.released), (0, WinBuf::None, 0));
+    }
+
+    #[test]
+    fn win_pressed_alone_still_opens_start() {
+        let rules = vec![rule(M_WIN, E, keys("Ctrl+E"))];
+        let i = inp(&rules, true, false);
+        let mut c = HookCore::default();
+        let got = run(&mut c, &i, &[(LWIN, true), (LWIN, false)]);
+        assert_eq!(got, vec![vec![Action::Swallow], vec![Action::TapWin(LWIN)]]);
+        assert_eq!((c.mods, c.win), (0, WinBuf::None));
+    }
+
+    #[test]
+    fn win_combo_without_a_rule_still_reaches_windows() {
+        let rules = vec![rule(M_WIN, E, keys("Ctrl+E"))];
+        let i = inp(&rules, true, false);
+        let mut c = HookCore::default();
+        let got = run(&mut c, &i, &[(LWIN, true), (X, true), (X, false), (LWIN, false)]);
+        assert_eq!(got, vec![
+            vec![Action::Swallow],
+            vec![Action::PassWithWinDown(LWIN)],
+            vec![Action::Pass],
+            vec![Action::Pass],
+        ]);
+        assert_eq!((c.mods, c.win, c.released), (0, WinBuf::None, 0));
+    }
+
+    #[test]
+    fn win_shift_s_without_a_rule_is_native() {
+        let rules = vec![rule(M_WIN, E, keys("Ctrl+E"))];
+        let i = inp(&rules, true, false);
+        let mut c = HookCore::default();
+        let got = run(&mut c, &i, &[
+            (LWIN, true), (LSHIFT, true), (S, true), (S, false), (LSHIFT, false), (LWIN, false),
+        ]);
+        assert_eq!(got, vec![
+            vec![Action::Swallow],
+            vec![Action::Pass],
+            vec![Action::PassWithWinDown(LWIN)],
+            vec![Action::Pass],
+            vec![Action::Pass],
+            vec![Action::Pass],
+        ]);
+        assert_eq!((c.mods, c.win), (0, WinBuf::None));
+    }
+
+    #[test]
+    fn win_shift_s_can_be_remapped_as_a_whole() {
+        let rules = vec![rule(M_WIN | M_SHIFT, S, keys("Ctrl+Shift+S"))];
+        let i = inp(&rules, true, false);
+        let mut c = HookCore::default();
+        let got = run(&mut c, &i, &[
+            (LWIN, true), (LSHIFT, true), (S, true), (S, false), (LSHIFT, false), (LWIN, false),
+        ]);
+        assert_eq!(got, vec![
+            vec![Action::Swallow],
+            vec![Action::Pass],
+            vec![Action::Fire(rules[0].clone())],
+            vec![Action::Pass],
+            vec![Action::Pass],
+            vec![Action::Swallow],
+        ]);
+        assert_eq!((c.mods, c.win), (0, WinBuf::None));
+    }
+
+    #[test]
+    fn win_l_can_be_remapped_as_a_trigger() {
+        let rules = vec![rule(M_WIN, L, keys("Ctrl+L"))];
+        let i = inp(&rules, true, false);
+        let mut c = HookCore::default();
+        let got = run(&mut c, &i, &[(LWIN, true), (L, true), (L, false), (LWIN, false)]);
+        assert_eq!(got, vec![
+            vec![Action::Swallow],
+            vec![Action::Fire(rules[0].clone())],
+            vec![Action::Pass],
+            vec![Action::Swallow],
+        ]);
+    }
+
+    #[test]
+    fn win_alt_r_matches_only_with_exact_modifiers() {
+        let rules = vec![rule(M_WIN | M_ALT, R, keys("Ctrl+R"))];
+        let i = inp(&rules, true, false);
+        let mut c = HookCore::default();
+        let got = run(&mut c, &i, &[
+            (LALT, true), (LWIN, true), (R, true), (R, false), (LWIN, false), (LALT, false),
+        ]);
+        assert_eq!(got, vec![
+            vec![Action::Pass],
+            vec![Action::Swallow],
+            vec![Action::Fire(rules[0].clone())],
+            vec![Action::Pass],
+            vec![Action::Swallow],
+            vec![Action::Pass],
+        ]);
+
+        // Win+Shift+R must not fire the Win+Alt+R rule; it falls through to Windows.
+        let mut c = HookCore::default();
+        let got = run(&mut c, &i, &[(LWIN, true), (LSHIFT, true), (R, true), (R, false), (LSHIFT, false), (LWIN, false)]);
+        assert_eq!(got[2], vec![Action::PassWithWinDown(LWIN)]);
+    }
+
+    #[test]
+    fn paused_keyflow_does_not_hold_the_win_key() {
+        let rules = vec![rule(M_WIN, E, keys("Ctrl+E"))];
+        let i = inp(&rules, false, false);
+        let mut c = HookCore::default();
+        let got = run(&mut c, &i, &[(LWIN, true), (E, true), (E, false), (LWIN, false)]);
+        assert_eq!(got, vec![vec![Action::Pass], vec![Action::Pass], vec![Action::Pass], vec![Action::Pass]]);
+    }
+
+    #[test]
+    fn toggle_rule_still_works_while_paused() {
+        let rules = vec![rule(M_WIN, P, RuleAction::Toggle)];
+        let i = inp(&rules, false, false);
+        let mut c = HookCore::default();
+        let got = run(&mut c, &i, &[(LWIN, true), (P, true), (P, false), (LWIN, false)]);
+        assert_eq!(got, vec![
+            vec![Action::Swallow],
+            vec![Action::Fire(rules[0].clone())],
+            vec![Action::Pass],
+            vec![Action::Swallow],
+        ]);
+    }
+
+    #[test]
+    fn without_win_rules_the_win_key_is_never_touched() {
+        let rules = vec![rule(M_CTRL, 0x4B, keys("Ctrl+Shift+K"))];
+        let i = inp(&rules, true, false);
+        let mut c = HookCore::default();
+        let got = run(&mut c, &i, &[(LWIN, true), (LWIN, false)]);
+        assert_eq!(got, vec![vec![Action::Pass], vec![Action::Pass]]);
+    }
+
+    #[test]
+    fn capture_records_a_win_combo_and_hides_it_from_windows() {
+        let rules: Vec<Rule> = vec![];
+        let i = inp(&rules, true, true);
+        let mut c = HookCore::default();
+        let got = run(&mut c, &i, &[
+            (LWIN, true), (LSHIFT, true), (S, true), (S, false), (LSHIFT, false), (LWIN, false),
+        ]);
+        assert_eq!(got, vec![
+            vec![Action::Swallow],
+            vec![Action::Pass],
+            vec![Action::Captured(S, M_WIN | M_SHIFT)],
+            vec![Action::Pass],
+            vec![Action::Pass],
+            vec![Action::Swallow],
+        ]);
+        assert_eq!((c.mods, c.win), (0, WinBuf::None));
+    }
+
+    #[test]
+    fn escape_cancels_a_capture() {
+        let rules: Vec<Rule> = vec![];
+        let i = inp(&rules, true, true);
+        let mut c = HookCore::default();
+        let got = run(&mut c, &i, &[(LWIN, true), (ESC, true), (ESC, false), (LWIN, false)]);
+        assert_eq!(got, vec![
+            vec![Action::Swallow],
+            vec![Action::Captured(0, 0)],
+            vec![Action::Pass],
+            vec![Action::Swallow],
+        ]);
+    }
+
+    #[test]
+    fn physical_key_up_of_a_forced_released_modifier_is_swallowed() {
+        let rules = vec![rule(M_ALT, 0x78, keys("Ctrl+T"))]; // Alt+F9 → Ctrl+T
+        let i = inp(&rules, true, false);
+        let mut c = HookCore::default();
+        let got = run(&mut c, &i, &[(LALT, true), (0x78, true), (0x78, false), (LALT, false)]);
+        assert_eq!(got[0], vec![Action::Pass]);
+        assert_eq!(got[1], vec![Action::Fire(rules[0].clone())]);
+
+        // Simulate release_held_modifiers(): the OS was told Alt is up.
+        c.released |= M_ALT;
+        // Physical Alt key-up is swallowed once and clears the debt.
+        assert_eq!(c.on_key(LALT, false, &i), vec![Action::Swallow]);
+        assert_eq!(c.released & M_ALT, 0);
+        // The next physical Alt key-up (no debt) passes normally.
+        c.on_key(LALT, true, &i);
+        assert_eq!(c.on_key(LALT, false, &i), vec![Action::Pass]);
+    }
+
+    #[test]
+    fn modifier_still_held_can_trigger_again_after_forced_release() {
+        let rules = vec![rule(M_CTRL, 0x78, keys("Ctrl+T"))]; // Ctrl+F9, held Ctrl stays tracked
+        let i = inp(&rules, true, false);
+        let mut c = HookCore::default();
+        c.on_key(LCTRL, true, &i);
+        c.released |= M_CTRL; // first trigger released Ctrl at the OS level
+        let got = c.on_key(0x78, true, &i);
+        assert_eq!(got, vec![Action::Fire(rules[0].clone())]);
+        assert_eq!(c.mods & M_CTRL, M_CTRL);
+    }
 }
