@@ -4,7 +4,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-edition%202024-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](#requirements)
-[![Status](https://img.shields.io/badge/status-beta%20%C2%B7%20v0.6.1-e0a020)](#known-limitations)
+[![Status](https://img.shields.io/badge/status-beta%20%C2%B7%20v0.6.2-e0a020)](#known-limitations)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 > **Beta.** KeyFlow is a working early build, not finished software. It changes how your keyboard behaves, so read [Known limitations](#known-limitations) before relying on it.
@@ -135,7 +135,7 @@ action = "Toggle"       # pauses / resumes KeyFlow
 KeyFlow keeps itself up to date from this repository's GitHub releases.
 
 - **On startup** a worker thread asks `https://github.com/jawadCircuit/KeyFlow/releases/latest` for the newest release tag (it follows GitHub's redirect to `/releases/tag/<tag>`; no GitHub API key or account is involved, and nothing about you is sent — just a plain HTTPS GET). The request is made with Windows' built-in WinHTTP, so there are no extra network libraries or DLLs to ship.
-- **The button** in the header is small and quiet: it reads **Check for updates**, or **Checking…** while the request is in flight. When you're already current, hovering it says *You're on the latest version (v0.6.1)*.
+- **The button** in the header is small and quiet: it reads **Check for updates**, or **Checking…** while the request is in flight. When you're already current, hovering it says *You're on the latest version (v0.6.2)*.
 - **When a newer version exists** the button changes to **Update to vX.Y.Z** (with a **Notes** button beside it that opens the release page). Clicking it:
   1. downloads `keyflow.exe` from the release asset (with a live *Updating… 42 %* progress readout);
   2. sanity-checks that the download really is a Windows executable;
@@ -152,7 +152,7 @@ KeyFlow/
 │  ├─ main.rs      rule engine, Win-key-aware hook state machine, input synthesis, config,
 │  │               egui UI, unit tests (`cargo test`)
 │  └─ update.rs    self-updater: GitHub release check over WinHTTP, download, exe swap, restart
-├─ Cargo.toml      keyflow 0.6.1 · Rust 2024 · egui/eframe 0.31 · windows 0.59 · serde + toml · parking_lot · once_cell
+├─ Cargo.toml      keyflow 0.6.2 · Rust 2024 · egui/eframe 0.31 · windows 0.59 · serde + toml · parking_lot · once_cell
 ├─ LICENSE         MIT
 └─ README.md
 ```
@@ -171,6 +171,7 @@ KeyFlow runs in user mode and plays by Windows' rules — some things are simply
 - **`Run` paths** are passed to `ShellExecuteW` as a single string, so use a full path for programs whose folder is not on `PATH`; quotes are not specially parsed.
 - **No tray icon yet** — Pause / Resume lives in the window header.
 - **The GUI is minimal** and has had little polish.
+- **Other keyboard-hook programs compete for your keys.** Windows calls the most recently installed low-level keyboard hook first, so a script in AutoHotkey (or a similar tool) that maps a combination like `Win+Q` can catch it before KeyFlow does. KeyFlow reinstalls its hook when you start a capture, save a hotkey or pause/resume, which puts it back in front and is enough for rules and capture as long as the other program does not keep re-taking precedence (AutoHotkey re-takes it after it sends keys); if a combination still runs the other program's action, pause or remove that script.
 - **Self-update needs internet and a writable folder** — KeyFlow downloads new versions from GitHub, so it must be able to reach `github.com`; and it replaces `keyflow.exe` in place, so if you keep it in a read-only location use the release page instead. The exe is replaced immediately before restarting, so the update takes effect once, on that click — it never runs in the background.
 - **Not code-signed**, so Windows SmartScreen may warn the first time you run the built `.exe`.
 
@@ -187,6 +188,12 @@ KeyFlow runs in user mode and plays by Windows' rules — some things are simply
 - [ ] Clean up the compiler warnings and split `main.rs` into modules
 
 ## Changelog
+
+### v0.6.2 — capture wins over other keyboard hooks
+
+- **Fixed: pressing a combination that already has a rule ran the old action instead of being captured.** When another program with a low-level keyboard hook — in practice an AutoHotkey script started at login — installed its hook after KeyFlow, Windows called it first, so the combination was acted on before KeyFlow could see it. KeyFlow now reinstalls its keyboard hook at the moment you click **Click, then press keys** (and after saving a hotkey, finishing a Replace-tab capture, or pausing/resuming), which puts it back at the front of the hook chain and switches modifier/Win-buffer state to what is physically held. Reinstalling is done on the hook thread and the UI waits for it, so no key press races the swap.
+- **Fixed: the window stayed on "Press your key combination…" after a capture.** The capture result arrives on the hook thread and only reaches the UI on its next poll; the frame that handled it did not ask for a repaint, so the prompt and the old hotkey stayed on screen until the mouse moved. The UI now repaints immediately once a capture ends (by result or by Esc).
+- Verified with an AutoHotkey script running the same hook: clicks on **Click, then press keys** followed by `Win+Q` are swallowed by KeyFlow and shown as the captured hotkey. `cargo test`: 19 passing.
 
 ### v0.6.1 — the "Add new hotkey" form is always visible
 

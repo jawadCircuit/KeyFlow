@@ -7,7 +7,7 @@ use parking_lot::RwLock;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
@@ -436,6 +436,7 @@ fn exe_dir() -> String {
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetModuleFileNameW(hmodule: HMODULE, lpFilename: *mut u16, nSize: u32) -> u32;
+    fn GetCurrentThreadId() -> u32;
 }
 
 fn config_path() -> String {
@@ -793,14 +794,17 @@ unsafe extern "system" fn low_level_keyboard_proc(
         let vk = kbs.vkCode as u16;
         let down = w_param.0 == WM_KEYDOWN as usize || w_param.0 == WM_SYSKEYDOWN as usize;
         #[cfg(debug_assertions)]
-        if std::env::var_os("KEYFLOW_TEST_TRACE").is_some() {
-            eprintln!("hook vk=0x{vk:02X} down={down} injected={injected} accept_inj={}", test_accepts_injected());
+        if test_tracing() {
+            test_trace(&format!(
+                "hook vk=0x{vk:02X} down={down} injected={injected} accept_inj={}",
+                test_accepts_injected()
+            ));
         }
         if !injected || test_accepts_injected() {
             let swallowed = dispatch_key(vk, down);
             #[cfg(debug_assertions)]
-            if std::env::var_os("KEYFLOW_TEST_TRACE").is_some() {
-                eprintln!("  -> swallow={swallowed}");
+            if test_tracing() {
+                test_trace(&format!("  -> swallow={swallowed}"));
             }
             if swallowed {
                 return LRESULT(1);
@@ -810,23 +814,159 @@ unsafe extern "system" fn low_level_keyboard_proc(
     unsafe { CallNextHookEx(None, code, w_param, l_param) }
 }
 
+/// Thread id of the hook thread, 0 until the hook is installed.
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+
+/// Private window message posted to the hook thread to ask it to reinstall the hook.
+const WM_KEYFLOW_REHOOK: u32 = WM_APP + 1;
+
+/// Windows calls the most recently installed low-level keyboard hook first. Another remapper
+/// (an AutoHotkey script with a `$#q::` hotkey, say) can end up in front of KeyFlow after it
+/// reinstalls its own hook, and then it swallows a combination before KeyFlow ever sees it —
+/// the other program's action runs instead of KeyFlow capturing the keys or matching a rule.
+/// Reinstalling KeyFlow's hook puts it back at the front of the chain.
+/// Debug builds only: `KEYFLOW_TEST_TRACE=1` logs hook diagnostics to stderr, and
+/// `KEYFLOW_TEST_TRACE_FILE=<path>` appends the same lines to a file (unbuffered per line,
+/// so the log can be read while the process is still running).
+#[cfg(debug_assertions)]
+fn test_trace(msg: &str) {
+    use std::io::Write;
+    if let Some(path) = std::env::var_os("KEYFLOW_TEST_TRACE_FILE") {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "{msg}");
+        }
+    }
+    eprintln!("{msg}");
+}
+
+#[cfg(debug_assertions)]
+fn test_tracing() -> bool {
+    std::env::var_os("KEYFLOW_TEST_TRACE").is_some()
+}
+
+fn refresh_hook() {
+    let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+    #[cfg(debug_assertions)]
+    if test_tracing() {
+        test_trace(&format!("refresh_hook tid={tid}"));
+    }
+    if tid == 0 {
+        return;
+    }
+    *REHOOK_DONE.0.lock() = false;
+    let r = unsafe { PostThreadMessageW(tid, WM_KEYFLOW_REHOOK, WPARAM(0), LPARAM(0)) };
+    #[cfg(debug_assertions)]
+    if test_tracing() {
+        test_trace(&format!("  post -> {r:?}"));
+    }
+    if r.is_err() {
+        return;
+    }
+    // Wait (briefly) for the hook thread to finish reinstalling, so the next key the user
+    // presses already travels through the new hook instead of racing the reinstall.
+    let mut done = REHOOK_DONE.0.lock();
+    while !*done {
+        if REHOOK_DONE.1.wait_for(&mut done, std::time::Duration::from_millis(500)).timed_out() {
+            break;
+        }
+    }
+}
+
+/// Signalled by the hook thread once a reinstall attempt (requested via `refresh_hook`) is over.
+static REHOOK_DONE: once_cell::sync::Lazy<(parking_lot::Mutex<bool>, parking_lot::Condvar)> =
+    once_cell::sync::Lazy::new(|| (parking_lot::Mutex::new(true), parking_lot::Condvar::new()));
+
+fn install_keyboard_hook(hinst: HINSTANCE) -> windows::core::Result<HHOOK> {
+    unsafe {
+        SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), Some(hinst), 0)
+    }
+}
+
 fn hook_thread() {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap();
-        let proc: HOOKPROC = Some(low_level_keyboard_proc);
-        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, proc, Some(hinst.into()), 0);
+        let hinst: HINSTANCE = hinst.into();
+        let hook = install_keyboard_hook(hinst);
         if hook.is_err() {
             // Release builds have no console, so report failures in keyflow.log next to the exe.
             let err = GetLastError().0;
             log_line(&format!("Failed to install keyboard hook (Win32 error {err})"));
             return;
         }
-        let hook = hook.unwrap();
+        let mut hook = hook.unwrap();
+        HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
+        #[cfg(debug_assertions)]
+        if test_tracing() {
+            test_trace(&format!("hook installed handle=0x{:X}", hook.0 as usize));
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
+            #[cfg(debug_assertions)]
+            if test_tracing() {
+                test_trace(&format!(
+                    "hook_thread msg hwnd_null={} msg=0x{:X}",
+                    msg.hwnd.0.is_null(),
+                    msg.message
+                ));
+            }
+            if msg.hwnd.0.is_null() && msg.message == WM_KEYFLOW_REHOOK {
+                // Unhook first, then install again: keeping the old hook while installing the
+                // new one would route every key through KeyFlow's state machine twice.
+                let _ = UnhookWindowsHookEx(hook);
+                let mut installed = None;
+                for _ in 0..3 {
+                    match install_keyboard_hook(hinst) {
+                        Ok(h) => {
+                            installed = Some(h);
+                            break;
+                        }
+                        Err(e) => {
+                            #[cfg(debug_assertions)]
+                            if test_tracing() {
+                                test_trace(&format!("  rehook install failed: {e:?}"));
+                            }
+                            #[cfg(not(debug_assertions))]
+                            let _ = &e;
+                            thread::sleep(std::time::Duration::from_millis(15));
+                        }
+                    }
+                }
+                match installed {
+                    Some(h) => {
+                        hook = h;
+                        #[cfg(debug_assertions)]
+                        if test_tracing() {
+                            test_trace(&format!("  rehook installed handle=0x{:X}", h.0 as usize));
+                        }
+                        // Start from what is physically down right now, so a reinstall while
+                        // a key is held cannot leave stale modifier / Win-buffer state behind.
+                        let mut core = HOOK_CORE.lock();
+                        core.mods = current_mods();
+                        let win_down = ((GetAsyncKeyState(VK_LWIN.0 as i32) as u16)
+                            | (GetAsyncKeyState(VK_RWIN.0 as i32) as u16))
+                            & 0x8000
+                            != 0;
+                        if !win_down {
+                            core.win = WinBuf::None;
+                        }
+                    }
+                    None => log_line("Failed to reinstall keyboard hook to reclaim key precedence"),
+                }
+                // Wake refresh_hook() on the UI thread.
+                {
+                    let mut done = REHOOK_DONE.0.lock();
+                    *done = true;
+                    REHOOK_DONE.1.notify_all();
+                }
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        #[cfg(debug_assertions)]
+        if test_tracing() {
+            test_trace("hook_thread message loop ended");
         }
 
         let _ = UnhookWindowsHookEx(hook);
@@ -951,6 +1091,9 @@ impl KeyFlowApp {
         CAPTURE_ACTIVE.store(true, Ordering::SeqCst);
         self.capturing = true;
         self.replace_idx = replace_idx;
+        // Make sure KeyFlow is in front of any other remapper's hook before the user presses
+        // the combination, otherwise that program would swallow it before we can capture it.
+        refresh_hook();
     }
 
     /// Stop listening for a hotkey; nothing is applied.
@@ -970,12 +1113,17 @@ impl KeyFlowApp {
         }
         if let Some(ci) = self.replace_idx {
             let target_action = RuleAction::Keys(CATALOG[ci].2.to_string());
-            let mut st = HOOK_STATE.write();
-            if let Some(idx) = find_rule_for(&st.rules, vk, mods) {
-                st.rules.remove(idx);
+            {
+                let mut st = HOOK_STATE.write();
+                if let Some(idx) = find_rule_for(&st.rules, vk, mods) {
+                    st.rules.remove(idx);
+                }
+                st.rules.push(Rule { vk, mods, action: target_action });
+                save_rules(&st);
             }
-            st.rules.push(Rule { vk, mods, action: target_action });
-            save_rules(&st);
+            // A new rule should get first pick of its keys even if another remapper's hook
+            // was ahead of ours when the capture started.
+            refresh_hook();
         } else {
             self.hotkey_vk = vk;
             self.hotkey_mods = mods;
@@ -994,9 +1142,12 @@ impl KeyFlowApp {
                 ui.heading(egui::RichText::new("KeyFlow").size(28.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(if self.state.read().enabled { "Pause" } else { "Resume" }).clicked() {
-                        let mut s = self.state.write();
-                        s.enabled = !s.enabled;
-                        save_rules(&s);
+                        {
+                            let mut s = self.state.write();
+                            s.enabled = !s.enabled;
+                            save_rules(&s);
+                        }
+                        refresh_hook();
                     }
                     KeyFlowApp::update_ui(ui, ctx);
                 });
@@ -1166,11 +1317,17 @@ impl KeyFlowApp {
                                     mods: self.hotkey_mods,
                                     action,
                                 };
-                                let mut st = HOOK_STATE.write();
-                                // A trigger can only have one rule: assigning a combination that is
-                                // already in the list overrides it instead of being silently ignored.
-                                let overridden = upsert_rule(&mut st.rules, rule);
-                                save_rules(&st);
+                                let overridden = {
+                                    let mut st = HOOK_STATE.write();
+                                    // A trigger can only have one rule: assigning a combination that is
+                                    // already in the list overrides it instead of being silently ignored.
+                                    let overridden = upsert_rule(&mut st.rules, rule);
+                                    save_rules(&st);
+                                    overridden
+                                };
+                                // Saving a rule is also the moment to get in front of any other
+                                // remapper's hook, so the new rule wins its keys from now on.
+                                refresh_hook();
                                 self.notice = Some(if overridden {
                                     format!("Overwrote the existing {label} hotkey.")
                                 } else {
@@ -1242,7 +1399,14 @@ impl eframe::App for KeyFlowApp {
         // Primary path: the keyboard hook swallows the pressed combination (Win+… included)
         // and leaves the result here. Poll for it while capturing.
         if let Some((vk, mods)) = CAPTURED.lock().take() {
+            #[cfg(debug_assertions)]
+            if test_tracing() {
+                test_trace(&format!("ui captured vk=0x{vk:02X} mods=0x{mods:X}"));
+            }
             self.finish_capture(vk, mods);
+            // Draw one more frame right away: the prompt and the captured hotkey on screen
+            // were laid out before this frame's result was known.
+            ctx.request_repaint();
             return;
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(30));
@@ -1270,6 +1434,9 @@ impl eframe::App for KeyFlowApp {
                 }
             }
         });
+        if !self.capturing {
+            ctx.request_repaint();
+        }
     }
 }
 
