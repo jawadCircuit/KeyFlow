@@ -1102,115 +1102,132 @@ impl KeyFlowApp {
     }
 
     fn draw_custom_tab(&mut self, ui: &mut egui::Ui) {
-        let state = self.state.read();
+        // The "Add new hotkey" form is pinned to the bottom of the tab so it is always
+        // fully visible. It used to sit below the scrolling list and on a normal-sized
+        // window its "+ Add hotkey" button was clipped off-screen, so nothing got saved.
+        egui::TopBottomPanel::bottom("custom_add_hotkey_form")
+            .resizable(false)
+            .show_inside(ui, |ui| {
+                ui.add_space(4.0);
+                ui.group(|ui| {
+                    ui.label("Add new hotkey");
 
-        ui.label("Your custom hotkeys");
-
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .max_height(ui.available_height() - 200.0)
-            .show(ui, |ui| {
-                if state.rules.is_empty() {
-                    ui.label("No custom hotkeys yet — add one below.");
-                }
-                let rules = state.rules.clone();
-                drop(state);
-                for (i, rule) in rules.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        ui.label(combo_to_string(rule.vk, rule.mods));
-                        let desc = match &rule.action {
-                            RuleAction::Toggle => "Pauses / resumes KeyFlow".to_string(),
-                            RuleAction::Keys(k) => format!("Replaces with: {}", k),
-                            RuleAction::Text(t) => format!("Types: {}", t),
-                            RuleAction::Run(p) => format!("Opens: {}", p),
-                            RuleAction::Url(u) => format!("Opens link: {}", u),
-                        };
-                        ui.label(desc);
-                        if ui.button("✕").clicked() {
-                            let mut st = HOOK_STATE.write();
-                            st.rules.remove(i);
-                            save_rules(&st);
+                        ui.label("Hotkey:");
+                        if self.capturing && self.replace_idx.is_none() {
+                            ui.label(egui::RichText::new("Press your key combination… (Esc cancels)").strong());
+                        } else {
+                            let label = if self.hotkey_vk != 0 {
+                                combo_to_string(self.hotkey_vk, self.hotkey_mods)
+                            } else {
+                                "Click, then press keys".to_string()
+                            };
+                            if ui.button(&label).clicked() {
+                                self.begin_capture(None);
+                            }
                         }
                     });
-                    ui.separator();
-                }
-            });
 
-        ui.separator();
-        ui.group(|ui| {
-            ui.label("Add new hotkey");
-
-            ui.horizontal(|ui| {
-                ui.label("Hotkey:");
-                if self.capturing && self.replace_idx.is_none() {
-                    ui.label(egui::RichText::new("Press your key combination… (Esc cancels)").strong());
-                } else {
-                    let label = if self.hotkey_vk != 0 {
-                        combo_to_string(self.hotkey_vk, self.hotkey_mods)
-                    } else {
-                        "Click, then press keys".to_string()
-                    };
-                    if ui.button(&label).clicked() {
-                        self.begin_capture(None);
-                    }
-                }
-            });
-
-            ui.label("Action:");
-            ui.radio_value(&mut self.custom_type, 0, "Text");
-            ui.radio_value(&mut self.custom_type, 1, "Keys");
-            ui.radio_value(&mut self.custom_type, 2, "Program");
-            ui.radio_value(&mut self.custom_type, 3, "URL");
-            ui.radio_value(&mut self.custom_type, 4, "Toggle");
-
-            ui.label("Value:");
-            if self.custom_type != 4 {
-                ui.text_edit_singleline(&mut self.custom_value);
-            } else {
-                ui.label("(none)");
-            }
-
-            if ui.button("+ Add hotkey").clicked() {
-                if self.hotkey_vk == 0 {
-                    self.notice = Some("Pick a hotkey first: click the button above, then press your keys.".to_string());
-                } else if self.custom_type != 4 && self.custom_value.trim().is_empty() {
-                    self.notice = Some("Enter a value for the action first.".to_string());
-                } else {
-                    let action = match self.custom_type {
-                        0 => RuleAction::Text(self.custom_value.trim().to_string()),
-                        1 => RuleAction::Keys(self.custom_value.trim().to_string()),
-                        2 => RuleAction::Run(self.custom_value.trim().to_string()),
-                        3 => RuleAction::Url(self.custom_value.trim().to_string()),
-                        _ => RuleAction::Toggle,
-                    };
-                    let label = combo_to_string(self.hotkey_vk, self.hotkey_mods);
-                    let rule = Rule {
-                        vk: self.hotkey_vk,
-                        mods: self.hotkey_mods,
-                        action,
-                    };
-                    let mut st = HOOK_STATE.write();
-                    // A trigger can only have one rule: assigning a combination that is
-                    // already in the list overrides it instead of being silently ignored.
-                    let overridden = upsert_rule(&mut st.rules, rule);
-                    save_rules(&st);
-                    self.notice = Some(if overridden {
-                        format!("Overwrote the existing {label} hotkey.")
-                    } else {
-                        format!("Added {label}.")
+                    ui.horizontal(|ui| {
+                        ui.label("Action:");
+                        ui.radio_value(&mut self.custom_type, 0, "Text");
+                        ui.radio_value(&mut self.custom_type, 1, "Keys");
+                        ui.radio_value(&mut self.custom_type, 2, "Program");
+                        ui.radio_value(&mut self.custom_type, 3, "URL");
+                        ui.radio_value(&mut self.custom_type, 4, "Toggle");
                     });
-                    self.hotkey_vk = 0;
-                    self.hotkey_mods = 0;
-                    self.custom_value.clear();
-                }
-            }
-            if let Some(msg) = &self.notice {
-                ui.label(egui::RichText::new(msg).color(egui::Color32::from_rgb(140, 200, 140)));
-            }
-        });
 
-        ui.separator();
-        ui.label(if self.state.read().enabled { "Active" } else { "Paused" });
+                    ui.horizontal(|ui| {
+                        ui.label("Value:");
+                        if self.custom_type != 4 {
+                            ui.add(egui::TextEdit::singleline(&mut self.custom_value).desired_width(280.0));
+                        } else {
+                            ui.label("(none)");
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        if ui.button("+ Add hotkey").clicked() {
+                            if self.hotkey_vk == 0 {
+                                self.notice = Some("Pick a hotkey first: click the button above, then press your keys.".to_string());
+                            } else if self.custom_type != 4 && self.custom_value.trim().is_empty() {
+                                self.notice = Some("Enter a value for the action first.".to_string());
+                            } else {
+                                let action = match self.custom_type {
+                                    0 => RuleAction::Text(self.custom_value.trim().to_string()),
+                                    1 => RuleAction::Keys(self.custom_value.trim().to_string()),
+                                    2 => RuleAction::Run(self.custom_value.trim().to_string()),
+                                    3 => RuleAction::Url(self.custom_value.trim().to_string()),
+                                    _ => RuleAction::Toggle,
+                                };
+                                let label = combo_to_string(self.hotkey_vk, self.hotkey_mods);
+                                let rule = Rule {
+                                    vk: self.hotkey_vk,
+                                    mods: self.hotkey_mods,
+                                    action,
+                                };
+                                let mut st = HOOK_STATE.write();
+                                // A trigger can only have one rule: assigning a combination that is
+                                // already in the list overrides it instead of being silently ignored.
+                                let overridden = upsert_rule(&mut st.rules, rule);
+                                save_rules(&st);
+                                self.notice = Some(if overridden {
+                                    format!("Overwrote the existing {label} hotkey.")
+                                } else {
+                                    format!("Added {label}.")
+                                });
+                                self.hotkey_vk = 0;
+                                self.hotkey_mods = 0;
+                                self.custom_value.clear();
+                            }
+                        }
+                        if let Some(msg) = &self.notice {
+                            ui.label(egui::RichText::new(msg).color(egui::Color32::from_rgb(140, 200, 140)));
+                        }
+                    });
+                });
+            });
+
+        let states = self.state.read();
+        let enabled = states.enabled;
+        let rules = states.rules.clone();
+        drop(states);
+
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Your custom hotkeys");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(if enabled { "Active" } else { "Paused" });
+                });
+            });
+
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if rules.is_empty() {
+                        ui.label("No custom hotkeys yet — add one below.");
+                    }
+                    for (i, rule) in rules.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(combo_to_string(rule.vk, rule.mods));
+                            let desc = match &rule.action {
+                                RuleAction::Toggle => "Pauses / resumes KeyFlow".to_string(),
+                                RuleAction::Keys(k) => format!("Replaces with: {}", k),
+                                RuleAction::Text(t) => format!("Types: {}", t),
+                                RuleAction::Run(p) => format!("Opens: {}", p),
+                                RuleAction::Url(u) => format!("Opens link: {}", u),
+                            };
+                            ui.label(desc);
+                            if ui.button("✕").clicked() {
+                                let mut st = HOOK_STATE.write();
+                                st.rules.remove(i);
+                                save_rules(&st);
+                            }
+                        });
+                        ui.separator();
+                    }
+                });
+        });
     }
 }
 
@@ -1320,6 +1337,9 @@ fn main() -> eframe::Result {
     });
 
     let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([900.0, 680.0])
+            .with_min_inner_size([620.0, 460.0]),
         ..Default::default()
     };
     eframe::run_native(
