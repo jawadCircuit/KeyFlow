@@ -1349,6 +1349,10 @@ struct KeyFlowApp {
     /// "Start with Windows" toggle state, read from the Run key at startup and changed only
     /// by the checkbox in the header.
     autostart: bool,
+    /// Frames left until the window is hidden for a `--minimized` (start with Windows) launch.
+    /// eframe always shows the window after its first painted frame, so the hide happens on
+    /// the following frame.
+    hide_on_start: u8,
 }
 
 impl Default for KeyFlowApp {
@@ -1367,6 +1371,7 @@ impl Default for KeyFlowApp {
             notice: None,
             raw_input_released: false,
             autostart: autostart_enabled(),
+            hide_on_start: if std::env::args().skip(1).any(|a| a == MINIMIZED_ARG) { 2 } else { 0 },
         }
     }
 }
@@ -1530,14 +1535,14 @@ impl KeyFlowApp {
                     if ui
                         .checkbox(&mut self.autostart, "Start with Windows")
                         .on_hover_text(
-                            "Launch KeyFlow automatically when you sign in to Windows, so your hotkeys work right after every reboot. No administrator rights needed; turn it off again to remove it.",
+                            "Launch KeyFlow automatically when you sign in to Windows, quietly in the notification area (no window opens), so your hotkeys work right after every reboot. Left-click the tray icon when you want the window. No administrator rights needed; turn it off again to remove it.",
                         )
                         .changed()
                     {
                         match set_autostart(self.autostart) {
                             Ok(()) => {
                                 self.notice = Some(if self.autostart {
-                                    "Start with Windows is on: KeyFlow will launch by itself when you sign in."
+                                    "Start with Windows is on: KeyFlow will start quietly in the tray when you sign in — hotkeys active, no window."
                                         .to_string()
                                 } else {
                                     "Start with Windows is off: KeyFlow will no longer launch by itself."
@@ -1836,6 +1841,15 @@ impl eframe::App for KeyFlowApp {
             self.raw_input_released = true;
             release_raw_input_registration();
         }
+        // Launched by Windows at sign-in (`--minimized`): stay in the notification area with
+        // no window on the desktop. eframe shows the window after its first painted frame, so
+        // wait one frame and then hide it.
+        if self.hide_on_start > 0 {
+            self.hide_on_start -= 1;
+            if self.hide_on_start == 0 {
+                hide_main_window();
+            }
+        }
         self.ui(ctx, _frame);
 
         if !self.capturing {
@@ -1955,9 +1969,14 @@ fn current_exe_path() -> Option<std::path::PathBuf> {
     }
 }
 
-/// The command stored in the Run key: the exe path in quotes (it may contain spaces).
+/// Argument Windows passes when launching KeyFlow at sign-in: start in the tray, without
+/// opening the window, so nothing pops up on the desktop at boot.
+const MINIMIZED_ARG: &str = "--minimized";
+
+/// The command stored in the Run key: the exe path in quotes (it may contain spaces),
+/// followed by `--minimized` so the app starts quietly in the notification area.
 fn autostart_command(exe: &std::path::Path) -> String {
-    format!("\"{}\"", exe.display())
+    format!("\"{}\" {MINIMIZED_ARG}", exe.display())
 }
 
 /// True when a Run-key value launches `exe`. Tolerates missing quotes, different case and
@@ -1981,11 +2000,8 @@ fn autostart_matches(value: &str, exe: &std::path::Path) -> bool {
     v_exe == e
 }
 
-/// True when the current exe is registered to start with Windows.
-fn autostart_enabled() -> bool {
-    let Some(exe) = current_exe_path() else {
-        return false;
-    };
+/// The command currently stored in the Run key (`KeyFlow` value), if any.
+fn autostart_value() -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut size = (buf.len() * 2) as u32;
     unsafe {
@@ -1999,12 +2015,35 @@ fn autostart_enabled() -> bool {
             Some(&mut size),
         );
         if r.0 != 0 {
-            return false;
+            return None;
         }
     }
     let len = (size as usize / 2).saturating_sub(1).min(buf.len());
-    let value = String::from_utf16_lossy(&buf[..len]);
-    autostart_matches(&value, &exe)
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// True when the current exe is registered to start with Windows.
+fn autostart_enabled() -> bool {
+    let Some(exe) = current_exe_path() else {
+        return false;
+    };
+    autostart_value().is_some_and(|value| autostart_matches(&value, &exe))
+}
+
+/// Called at startup: if KeyFlow is registered to start with Windows but the stored command
+/// is not the current form (for example an entry from an older version without
+/// `--minimized`, or one written by hand without quotes), rewrite it so the next sign-in
+/// launches this exe quietly in the tray.
+fn upgrade_autostart_entry() {
+    let Some(exe) = current_exe_path() else {
+        return;
+    };
+    let Some(stored) = autostart_value() else {
+        return;
+    };
+    if autostart_matches(&stored, &exe) && stored.trim() != autostart_command(&exe) {
+        let _ = set_autostart(true);
+    }
 }
 
 /// Add or remove the Run-key entry for the current exe. Registry errors are returned as a
@@ -2392,6 +2431,12 @@ fn main() -> eframe::Result {
     // Remove keyflow.exe.old left behind by an earlier self-update.
     update::cleanup_old_exe();
 
+    // Started by Windows at sign-in (`--minimized`): stay in the notification area without
+    // opening the window, so nothing pops up on the desktop at boot.
+    let start_hidden = std::env::args().skip(1).any(|a| a == MINIMIZED_ARG);
+    // Keep the startup entry in its current form (with `--minimized`) if it points at us.
+    upgrade_autostart_entry();
+
     thread::spawn(move || {
         hook_thread();
     });
@@ -2406,7 +2451,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([900.0, 680.0])
-            .with_min_inner_size([620.0, 460.0]),
+            .with_min_inner_size([620.0, 460.0])
+            .with_visible(!start_hidden),
         ..Default::default()
     };
     eframe::run_native(
@@ -2726,8 +2772,13 @@ mod tests {
     #[test]
     fn autostart_command_quotes_the_path() {
         let exe = std::path::Path::new(r"C:\Program Files\KeyFlow\keyflow.exe");
-        assert_eq!(autostart_command(exe), r#""C:\Program Files\KeyFlow\keyflow.exe""#);
+        assert_eq!(
+            autostart_command(exe),
+            r#""C:\Program Files\KeyFlow\keyflow.exe" --minimized"#
+        );
         assert!(autostart_matches(&autostart_command(exe), exe));
+        // An older/plain entry for the same exe still counts as "on" (it is upgraded at startup).
+        assert!(autostart_matches(r#""C:\Program Files\KeyFlow\keyflow.exe""#, exe));
     }
 
     #[test]
