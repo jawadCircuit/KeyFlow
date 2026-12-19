@@ -4,7 +4,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-edition%202024-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](#requirements)
-[![Status](https://img.shields.io/badge/status-beta%20%C2%B7%20v0.6.6-e0a020)](#known-limitations)
+[![Status](https://img.shields.io/badge/status-beta%20%C2%B7%20v0.6.7-e0a020)](#known-limitations)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 > **Beta.** KeyFlow is a working early build, not finished software. It changes how your keyboard behaves, so read [Known limitations](#known-limitations) before relying on it.
@@ -36,6 +36,7 @@ No drivers, no registry hacks, no background service. One executable and one `ke
 - **Autosave** — every change is written immediately to `keyflow.toml` next to the executable, and restored on the next launch.
 - **One-click updates** — KeyFlow checks for a newer release in the background when it starts. If there is one, a small **Update to vX.Y.Z** button appears in the header: one click downloads the new `keyflow.exe`, swaps it in and restarts. Nothing is installed unless you press it. See [Updates](#updates).
 - **Pause / Resume** — one button in the header, or a Toggle hotkey, suspends all rules without closing KeyFlow.
+- **Stays running in the notification area** — closing the KeyFlow window hides it to the tray icon instead of quitting, so your hotkeys (Replace and Custom alike) keep working. Left-click the tray icon to reopen the window; right-click it for **Open KeyFlow** / **Quit KeyFlow**. Only **Quit KeyFlow** ends the process and stops the rules. Launching `keyflow.exe` again while it's already running just brings the existing window back.
 - **No feedback loops** — keys injected by KeyFlow are flagged (`LLKHF_INJECTED`) and ignored by the hook, so a rule can never trigger itself.
 
 ## Requirements
@@ -68,6 +69,7 @@ Release builds are a GUI-subsystem executable, so launching `keyflow.exe` opens 
 2. **Replace shortcuts** tab — pick a category, search if you like, hit **Replace** on a row, then press the combination you want to use instead (for example `Win+Q` or `Win+Shift+S`). Press `Esc` to cancel. The row turns green, shows the new combination (**with Win+Q**) and **✕ Undo**. The old shortcut is handed the new combination, so nothing is lost: replacing *Open File Explorer* (`Win+E`) with `Win+Q` makes `Win+E` open Search (what `Win+Q` did natively) while `Win+Q` opens Explorer. **✕ Undo** removes both rules. As soon as a Replace is saved, focus is handed back to the window you were in before KeyFlow (or, if you closed it, the topmost app window behind KeyFlow), so you can test the new combination on that window — replacing *Close window* (`Alt+F4`) with `Win+Q` and pressing `Win+Q` closes that other window, not KeyFlow.
 3. **Custom keys** tab — click **Click, then press keys**, press your combination, choose the action type, type the value (not needed for *Toggle*), then **+ Add hotkey**. If that combination already has a rule, it is overwritten (a confirmation line says so).
 4. **Pause / Resume** in the top-right toggles everything on and off.
+5. **Closing the window** (the X button or Alt+F4 on KeyFlow) hides KeyFlow to the notification area; your rules keep running. Click the tray icon to bring the window back, or right-click it and choose **Quit KeyFlow** to really exit and release the keyboard hook.
 
 While a hotkey is being captured, the keys you press are swallowed — the combination is recorded and nothing else happens. Assigning `Win+E` does not open Explorer on the way, and assigning `Win+L` does not lock the PC.
 
@@ -158,7 +160,7 @@ The `[[replaces]]` entries are optional (older config files without them load fi
 KeyFlow keeps itself up to date from this repository's GitHub releases.
 
 - **On startup** a worker thread asks `https://github.com/jawadCircuit/KeyFlow/releases/latest` for the newest release tag (it follows GitHub's redirect to `/releases/tag/<tag>`; no GitHub API key or account is involved, and nothing about you is sent — just a plain HTTPS GET). The request is made with Windows' built-in WinHTTP, so there are no extra network libraries or DLLs to ship.
-- **The button** in the header is small and quiet: it reads **Check for updates**, or **Checking…** while the request is in flight. When you're already current, hovering it says *You're on the latest version (v0.6.6)*.
+- **The button** in the header is small and quiet: it reads **Check for updates**, or **Checking…** while the request is in flight. When you're already current, hovering it says *You're on the latest version (v0.6.7)*.
 - **When a newer version exists** the button changes to **Update to vX.Y.Z** (with a **Notes** button beside it that opens the release page). Clicking it:
   1. downloads `keyflow.exe` from the release asset (with a live *Updating… 42 %* progress readout);
   2. sanity-checks that the download really is a Windows executable;
@@ -175,7 +177,7 @@ KeyFlow/
 │  ├─ main.rs      rule engine, Win-key-aware hook state machine, input synthesis, config,
 │  │               egui UI, unit tests (`cargo test`)
 │  └─ update.rs    self-updater: GitHub release check over WinHTTP, download, exe swap, restart
-├─ Cargo.toml      keyflow 0.6.6 · Rust 2024 · egui/eframe 0.31 · windows 0.59 · serde + toml · parking_lot · once_cell
+├─ Cargo.toml      keyflow 0.6.7 · Rust 2024 · egui/eframe 0.31 · windows 0.59 · serde + toml · parking_lot · once_cell
 ├─ LICENSE         MIT
 └─ README.md
 ```
@@ -192,7 +194,7 @@ KeyFlow runs in user mode and plays by Windows' rules — some things are simply
 - **Games and apps that read raw input** may not respond to synthesized keys, because `SendInput` does not produce raw-input device events.
 - **Exact modifier matching** — the trigger fires only when the held modifiers match the rule exactly.
 - **`Run` paths** are passed to `ShellExecuteW` as a single string, so use a full path for programs whose folder is not on `PATH`; quotes are not specially parsed.
-- **No tray icon yet** — Pause / Resume lives in the window header.
+- **The tray menu is small** — Open KeyFlow / Quit KeyFlow only; Pause / Resume lives in the window header (or a Toggle hotkey). Windows 11 may put the new tray icon into the hidden-icons flyout (`^`) — drag it onto the taskbar to keep it visible.
 - **The GUI is minimal** and has had little polish.
 - **Other keyboard-hook programs compete for your keys.** Windows calls the most recently installed low-level keyboard hook first, so a script in AutoHotkey (or a similar tool) that maps a combination like `Win+Q` can catch it before KeyFlow does. KeyFlow reinstalls its hook when you start a capture, save a hotkey or pause/resume, which puts it back in front and is enough for rules and capture as long as the other program does not keep re-taking precedence (AutoHotkey re-takes it after it sends keys); if a combination still runs the other program's action, pause or remove that script.
 - **Self-update needs internet and a writable folder** — KeyFlow downloads new versions from GitHub, so it must be able to reach `github.com`; and it replaces `keyflow.exe` in place, so if you keep it in a read-only location use the release page instead. The exe is replaced immediately before restarting, so the update takes effect once, on that click — it never runs in the background.
@@ -200,7 +202,8 @@ KeyFlow runs in user mode and plays by Windows' rules — some things are simply
 
 ## Roadmap
 
-- [ ] System tray icon with a right-click Pause / Resume menu
+- [x] System tray icon (left-click opens the window, right-click Quit)
+- [ ] Pause / Resume from the tray menu
 - [ ] Per-application rules
 - [ ] Import / export of rule sets
 - [ ] Start with Windows option
@@ -211,6 +214,14 @@ KeyFlow runs in user mode and plays by Windows' rules — some things are simply
 - [ ] Clean up the compiler warnings and split `main.rs` into modules
 
 ## Changelog
+
+### v0.6.7 — closing the window no longer stops your hotkeys (runs in the notification area)
+
+- **Fixed: after registering a key, closing KeyFlow stopped every rule (custom keys too).** The keyboard hook lives in the KeyFlow process, and closing the window ended that process. Now the close button (or Alt+F4 on KeyFlow) cancels the close and hides the window to a tray icon; the process and its hook keep running, so all rules keep working while KeyFlow is "closed". A one-time notification says KeyFlow is still running and where the icon is.
+- **Tray icon:** left-click (or double-click) brings the window back and to the front; right-click shows **Open KeyFlow** / **Quit KeyFlow**. *Quit KeyFlow* removes the icon, ends the process and with it the hook. The icon is re-added automatically if Explorer restarts.
+- **Opening `keyflow.exe` again just reopens the existing window.** A second launch of the same install detects the running instance, asks it to show its window and exits without installing a second hook (two instances would otherwise both act on every key). A debug build in `target\debug` and the installed copy are treated as separate installs.
+- **Self-update hand-over:** the updater starts the new exe with `--after-update` so the fresh instance is never mistaken for a second launch while the old process is still exiting.
+- Verified with the real executable: closing the window hides it while the process stays responsive; a custom key (`F9 → Win+E`) still opens Explorer while hidden; launching the exe again reopens the window and exits the second process; the tray Quit command ends the process and the key stops firing. `cargo test`: 28 passing.
 
 ### v0.6.6 — the window no longer freezes after a Replace (or custom-hotkey) capture
 

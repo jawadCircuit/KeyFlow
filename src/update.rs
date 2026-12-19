@@ -156,7 +156,9 @@ fn replace_and_restart(exe: &Path, new_exe: &Path) -> Result<(), String> {
         return Err(format!("couldn't put the new version in place: {e}"));
     }
     let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
-    match std::process::Command::new(exe).current_dir(dir).spawn() {
+    // `--after-update` tells the new instance this is a hand-over, not a second launch of a
+    // running KeyFlow (see claim_single_instance).
+    match std::process::Command::new(exe).arg("--after-update").current_dir(dir).spawn() {
         Ok(_) => std::process::exit(0), // the new instance takes over
         Err(e) => {
             let _ = std::fs::rename(exe, new_exe);

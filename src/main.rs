@@ -9,12 +9,19 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::thread;
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod update;
@@ -1516,6 +1523,14 @@ impl KeyFlowApp {
                 });
             });
             ui.label("Browse real shortcuts by niche, then replace any of them with your own keys.");
+            ui.label(
+                egui::RichText::new(
+                    "Closing this window hides KeyFlow to the notification area (tray) — your hotkeys keep working. \
+                     Left-click the tray icon to reopen, right-click it and choose Quit KeyFlow to exit.",
+                )
+                .small()
+                .color(egui::Color32::GRAY),
+            );
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -1773,6 +1788,18 @@ impl KeyFlowApp {
 
 impl eframe::App for KeyFlowApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // The keyboard hook lives in this process, so the window must not end it: the close
+        // button (or Alt+F4 on KeyFlow) hides KeyFlow to the notification area and the rules
+        // keep working. "Quit KeyFlow" in the tray menu really exits (see quit_keyflow).
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            hide_main_window();
+            if self.capturing {
+                self.stop_capture();
+            }
+            notify_minimized_to_tray();
+        }
+
         if !self.raw_input_released {
             self.raw_input_released = true;
             release_raw_input_registration();
@@ -1878,10 +1905,334 @@ fn egui_mods_to_mods(mods: &egui::Modifiers) -> u16 {
 }
 
 // ---------------------------------------------------------------------------
+//  Background lifetime: close hides to the notification area, tray icon, single instance
+// ---------------------------------------------------------------------------
+//
+//  The keyboard hook lives in this process: if the process exited when the window was
+//  closed, every rule (custom keys included) would stop. So the window's close button hides
+//  KeyFlow to the notification area instead. The tray icon brings the window back (left
+//  click) or quits for real (right click -> Quit KeyFlow, which removes the hook).
+
+/// Hidden tray window, so the UI thread can show the one-time "still running" notice.
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static HIDE_NOTICE_SHOWN: AtomicBool = AtomicBool::new(false);
+
+const WM_TRAY_ICON: u32 = WM_APP + 0x20;
+const TRAY_CMD_OPEN: usize = 1;
+const TRAY_CMD_QUIT: usize = 2;
+
+/// HWND of KeyFlow's own egui window (winit class "Window Class", title "KeyFlow").
+fn main_window_hwnd() -> Option<HWND> {
+    struct Ctx {
+        pid: u32,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+        if window_pid(hwnd) != ctx.pid {
+            return BOOL(1);
+        }
+        let mut class = [0u16; 32];
+        let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+        if String::from_utf16_lossy(&class[..n.min(class.len())]) != "Window Class" {
+            return BOOL(1);
+        }
+        let mut title = [0u16; 16];
+        let tn = unsafe { GetWindowTextW(hwnd, &mut title) }.max(0) as usize;
+        if String::from_utf16_lossy(&title[..tn.min(title.len())]) != "KeyFlow" {
+            return BOOL(1);
+        }
+        ctx.found = Some(hwnd);
+        BOOL(0)
+    }
+    let mut ctx = Ctx { pid: std::process::id(), found: None };
+    unsafe {
+        let _ = EnumWindows(Some(visit), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.found
+}
+
+/// Bring the window back from the tray and to the front.
+///
+/// This is done with plain Win32 calls (not an egui viewport command) because egui only runs
+/// its update loop while the window is visible: a repaint request for a hidden window never
+/// reaches `update()`, so the tray could not wake it that way.
+fn show_main_window() {
+    let Some(hwnd) = main_window_hwnd() else {
+        return;
+    };
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Hide the window to the notification area. Plain Win32 on purpose: winit keeps its own
+/// "visible" flag, and hiding through `ViewportCommand::Visible(false)` would leave that
+/// flag false after `show_main_window()` re-shows the window, making later hides a no-op.
+fn hide_main_window() {
+    if let Some(hwnd) = main_window_hwnd() {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// Really quit: remove the tray icon and end the process, and with it the keyboard hook.
+fn quit_keyflow() -> ! {
+    let raw = TRAY_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        let data = tray_data(hwnd);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+        }
+    }
+    std::process::exit(0);
+}
+
+fn copy_wide<const N: usize>(dst: &mut [u16; N], text: &str) {
+    for (slot, ch) in dst.iter_mut().zip(text.encode_utf16()) {
+        *slot = ch;
+    }
+}
+
+fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        ..Default::default()
+    }
+}
+
+/// Adds the KeyFlow icon to the notification area. Also called again when Explorer restarts.
+unsafe fn add_tray_icon(hwnd: HWND) -> bool {
+    unsafe {
+        let mut data = tray_data(hwnd);
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.uCallbackMessage = WM_TRAY_ICON;
+        // keyflow.exe has no embedded icon resource, so use the standard application icon.
+        data.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        copy_wide(&mut data.szTip, "KeyFlow - hotkeys are active");
+        Shell_NotifyIconW(NIM_ADD, &data).as_bool()
+    }
+}
+
+/// One-time balloon the first time the window is closed: tells the user KeyFlow is still
+/// running and where to find it (Windows 11 puts new tray icons in the overflow flyout).
+fn notify_minimized_to_tray() {
+    if HIDE_NOTICE_SHOWN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let raw = TRAY_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    let mut data = tray_data(hwnd);
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = NIIF_INFO;
+    copy_wide(&mut data.szInfoTitle, "KeyFlow is still running");
+    copy_wide(
+        &mut data.szInfo,
+        "Your hotkeys keep working. Right-click the tray icon to quit KeyFlow.",
+    );
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+}
+
+/// Right-click menu of the tray icon: Open KeyFlow / Quit KeyFlow.
+unsafe fn show_tray_menu(hwnd: HWND) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_OPEN, w!("Open KeyFlow"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_QUIT, w!("Quit KeyFlow"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        // Required so the menu closes when the user clicks somewhere else.
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        match cmd.0 as usize {
+            TRAY_CMD_OPEN => show_main_window(),
+            TRAY_CMD_QUIT => quit_keyflow(),
+            _ => {}
+        }
+    }
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_TRAY_ICON => {
+                match lparam.0 as u32 {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_main_window(),
+                    WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd),
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            // Also accept the menu commands as messages (used by tests and keyboard access).
+            WM_COMMAND => {
+                match (wparam.0 & 0xFFFF) as usize {
+                    TRAY_CMD_OPEN => show_main_window(),
+                    TRAY_CMD_QUIT => quit_keyflow(),
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            _ => {
+                // Explorer restarted: the notification area forgot every icon, so add ours again.
+                let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+                if taskbar_created != 0 && msg == taskbar_created {
+                    add_tray_icon(hwnd);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+    }
+}
+
+/// Owns the hidden tray window and its message loop for the lifetime of the process.
+fn tray_thread() {
+    unsafe {
+        let Ok(hmodule) = GetModuleHandleW(None) else {
+            return;
+        };
+        let hinst: HINSTANCE = hmodule.into();
+        let class = w!("KeyFlowTray");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(tray_wnd_proc),
+            hInstance: hinst,
+            lpszClassName: class,
+            ..Default::default()
+        };
+        if RegisterClassExW(&wc) == 0 {
+            return;
+        }
+        // A regular (but never shown) top-level window: unlike a message-only window it
+        // receives the TaskbarCreated broadcast and its popup menu dismisses correctly.
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            w!("KeyFlow"),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst),
+            None,
+        ) else {
+            return;
+        };
+        TRAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        let added = add_tray_icon(hwnd);
+        #[cfg(debug_assertions)]
+        if test_tracing() {
+            test_trace(&format!("tray icon added={added}"));
+        }
+        let _ = added;
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).into() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let data = tray_data(hwnd);
+        let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+    }
+}
+
+/// Name of the event that marks "a KeyFlow from this folder is running". Copies in the same
+/// folder share one instance; a debug build in target\debug does not collide with the
+/// installed copy.
+fn instance_event_name() -> String {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .map(|d| d.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    // FNV-1a: stable for the same folder across builds.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in dir.bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("Local\\KeyFlowShow-{hash:016x}")
+}
+
+/// Returns false when another KeyFlow for this folder is already running: that instance is
+/// asked to show its window and this process should exit without touching the hook.
+fn claim_single_instance() -> bool {
+    // The updater starts the new exe right before the old process exits; that hand-over is
+    // not a second launch.
+    if std::env::args().any(|a| a == "--after-update") {
+        return true;
+    }
+    let name: Vec<u16> = instance_event_name().encode_utf16().chain(std::iter::once(0)).collect();
+    let name = PCWSTR(name.as_ptr());
+    unsafe {
+        if let Ok(existing) = OpenEventW(EVENT_MODIFY_STATE, false, name) {
+            // This process was just launched by the user, so it may pass on the right to bring
+            // the already-running instance's window to the front.
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = SetEvent(existing);
+            return false;
+        }
+        if let Ok(event) = CreateEventW(None, false, false, name) {
+            // A later launch (or the updater) sets the event: bring the window back.
+            // (HANDLE is not Send, so the waiter thread gets the raw value.)
+            let raw = event.0 as isize;
+            thread::spawn(move || loop {
+                let event = HANDLE(raw as *mut core::ffi::c_void);
+                if WaitForSingleObject(event, u32::MAX) == WAIT_OBJECT_0 {
+                    show_main_window();
+                } else {
+                    break;
+                }
+            });
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
 //  Main
 // ---------------------------------------------------------------------------
 
 fn main() -> eframe::Result {
+    if !claim_single_instance() {
+        // Another KeyFlow (same folder) is already running and was just asked to show itself.
+        return Ok(());
+    }
+
     // Release builds have no console: keep panic messages in keyflow.log instead of losing them.
     std::panic::set_hook(Box::new(|info| {
         log_line(&format!("panic: {info}"));
@@ -1894,6 +2245,7 @@ fn main() -> eframe::Result {
         hook_thread();
     });
     track_foreign_foreground();
+    thread::spawn(tray_thread);
 
     #[cfg(debug_assertions)]
     if test_tracing() {
