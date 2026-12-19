@@ -4,7 +4,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-edition%202024-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](#requirements)
-[![Status](https://img.shields.io/badge/status-beta%20%C2%B7%20v0.6.7-e0a020)](#known-limitations)
+[![Status](https://img.shields.io/badge/status-beta%20%C2%B7%20v0.6.8-e0a020)](#known-limitations)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 > **Beta.** KeyFlow is a working early build, not finished software. It changes how your keyboard behaves, so read [Known limitations](#known-limitations) before relying on it.
@@ -37,6 +37,7 @@ No drivers, no registry hacks, no background service. One executable and one `ke
 - **One-click updates** — KeyFlow checks for a newer release in the background when it starts. If there is one, a small **Update to vX.Y.Z** button appears in the header: one click downloads the new `keyflow.exe`, swaps it in and restarts. Nothing is installed unless you press it. See [Updates](#updates).
 - **Pause / Resume** — one button in the header, or a Toggle hotkey, suspends all rules without closing KeyFlow.
 - **Stays running in the notification area** — closing the KeyFlow window hides it to the tray icon instead of quitting, so your hotkeys (Replace and Custom alike) keep working. Left-click the tray icon to reopen the window; right-click it for **Open KeyFlow** / **Quit KeyFlow**. Only **Quit KeyFlow** ends the process and stops the rules. Launching `keyflow.exe` again while it's already running just brings the existing window back.
+- **Start with Windows** — a checkbox in the header registers (or removes) KeyFlow in Windows' per-user startup list (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`), so it launches by itself after every reboot and your rules are active without opening it. No administrator rights are needed, and the checkbox reflects what Windows actually has on the next start.
 - **No feedback loops** — keys injected by KeyFlow are flagged (`LLKHF_INJECTED`) and ignored by the hook, so a rule can never trigger itself.
 
 ## Requirements
@@ -70,6 +71,7 @@ Release builds are a GUI-subsystem executable, so launching `keyflow.exe` opens 
 3. **Custom keys** tab — click **Click, then press keys**, press your combination, choose the action type, type the value (not needed for *Toggle*), then **+ Add hotkey**. If that combination already has a rule, it is overwritten (a confirmation line says so).
 4. **Pause / Resume** in the top-right toggles everything on and off.
 5. **Closing the window** (the X button or Alt+F4 on KeyFlow) hides KeyFlow to the notification area; your rules keep running. Click the tray icon to bring the window back, or right-click it and choose **Quit KeyFlow** to really exit and release the keyboard hook.
+6. **Start with Windows** (checkbox in the header) — tick it once and KeyFlow launches by itself every time you sign in to Windows, so your hotkeys work after a reboot without opening anything. Untick it to remove the startup entry again. It is per-user and needs no administrator rights. Your rules are already saved automatically in `keyflow.toml` next to the exe, so the same rules are active on every launch.
 
 While a hotkey is being captured, the keys you press are swallowed — the combination is recorded and nothing else happens. Assigning `Win+E` does not open Explorer on the way, and assigning `Win+L` does not lock the PC.
 
@@ -160,7 +162,7 @@ The `[[replaces]]` entries are optional (older config files without them load fi
 KeyFlow keeps itself up to date from this repository's GitHub releases.
 
 - **On startup** a worker thread asks `https://github.com/jawadCircuit/KeyFlow/releases/latest` for the newest release tag (it follows GitHub's redirect to `/releases/tag/<tag>`; no GitHub API key or account is involved, and nothing about you is sent — just a plain HTTPS GET). The request is made with Windows' built-in WinHTTP, so there are no extra network libraries or DLLs to ship.
-- **The button** in the header is small and quiet: it reads **Check for updates**, or **Checking…** while the request is in flight. When you're already current, hovering it says *You're on the latest version (v0.6.7)*.
+- **The button** in the header is small and quiet: it reads **Check for updates**, or **Checking…** while the request is in flight. When you're already current, hovering it says *You're on the latest version (v0.6.8)*.
 - **When a newer version exists** the button changes to **Update to vX.Y.Z** (with a **Notes** button beside it that opens the release page). Clicking it:
   1. downloads `keyflow.exe` from the release asset (with a live *Updating… 42 %* progress readout);
   2. sanity-checks that the download really is a Windows executable;
@@ -177,7 +179,7 @@ KeyFlow/
 │  ├─ main.rs      rule engine, Win-key-aware hook state machine, input synthesis, config,
 │  │               egui UI, unit tests (`cargo test`)
 │  └─ update.rs    self-updater: GitHub release check over WinHTTP, download, exe swap, restart
-├─ Cargo.toml      keyflow 0.6.7 · Rust 2024 · egui/eframe 0.31 · windows 0.59 · serde + toml · parking_lot · once_cell
+├─ Cargo.toml      keyflow 0.6.8 · Rust 2024 · egui/eframe 0.31 · windows 0.59 · serde + toml · parking_lot · once_cell
 ├─ LICENSE         MIT
 └─ README.md
 ```
@@ -203,10 +205,10 @@ KeyFlow runs in user mode and plays by Windows' rules — some things are simply
 ## Roadmap
 
 - [x] System tray icon (left-click opens the window, right-click Quit)
+- [x] Start with Windows toggle (per-user Run key, no admin needed)
 - [ ] Pause / Resume from the tray menu
 - [ ] Per-application rules
 - [ ] Import / export of rule sets
-- [ ] Start with Windows option
 - [ ] Signed release builds and an installer
 - [x] Remap shell-owned `Win+…` combinations (Win key held back, replayed natively when no rule matches)
 - [x] Hook-driven hotkey capture so `Win+…` can be recorded in the UI
@@ -214,6 +216,12 @@ KeyFlow runs in user mode and plays by Windows' rules — some things are simply
 - [ ] Clean up the compiler warnings and split `main.rs` into modules
 
 ## Changelog
+
+### v0.6.8 — Start with Windows toggle
+
+- **New: "Start with Windows" checkbox in the header.** Ticking it writes one value (`KeyFlow` = `"<full path>\keyflow.exe"`) to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, so Windows launches KeyFlow by itself when the user signs in — after every reboot the hotkeys are active without opening anything. Unticking removes the value. Per-user, no administrator rights, and nothing is written to `keyflow.toml`. The checkbox state is read back from the registry on startup and compared with the exe's current path, so an entry written by hand or an installer, or left pointing at a moved/renamed exe, shows the right state; if a change fails, the checkbox reverts and a message explains why.
+- Rules were already saved permanently and automatically (`keyflow.toml` next to the exe, loaded on every launch); this closes the "starts at boot" half for every user, since KeyFlow is a portable exe with no installer.
+- Verified with the real debug build via UI Automation: clicking the checkbox turns it on and writes the Run value, relaunching shows it still on, clicking it again turns it off and removes the value; the registry was left as it was before the test. Unit tests cover how an entry is matched against the exe path. `cargo test`: 30 passing.
 
 ### v0.6.7 — closing the window no longer stops your hotkeys (runs in the notification area)
 

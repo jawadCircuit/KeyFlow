@@ -1,4 +1,4 @@
-// Release builds are a GUI-subsystem app, so launching keyflow.exe does not open a
+﻿// Release builds are a GUI-subsystem app, so launching keyflow.exe does not open a
 // black console window. Debug builds keep the console for `cargo run` diagnostics.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -13,6 +13,10 @@ use windows::core::{PCWSTR, w};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW,
+};
 use windows::Win32::System::Threading::{
     CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
 };
@@ -69,7 +73,7 @@ struct Rule {
 /// One **Replace shortcuts** action: the catalog shortcut `original` (e.g. "Win+E") is
 /// replaced by the combination `trigger_vk` + `trigger_mods` (e.g. Win+Q). Remembered so
 /// the tab can show the right row as Replaced and Undo can tell the two rules of a swap
-/// (`Win+Q → Win+E` and `Win+E → Win+Q`) apart from a replacement of the other side.
+/// (`Win+Q â†’ Win+E` and `Win+E â†’ Win+Q`) apart from a replacement of the other side.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
 struct Replace {
     original: String,
@@ -79,7 +83,7 @@ struct Replace {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct AppState {
-    // (Clone: the UI edits a snapshot, releases the lock, then saves it — see persist_state.)
+    // (Clone: the UI edits a snapshot, releases the lock, then saves it â€” see persist_state.)
     rules: Vec<Rule>,
     enabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -202,7 +206,7 @@ fn send_input(inputs: &[INPUT]) {
 /// eframe/egui's windowing layer (winit) registers every keyboard and mouse for Raw Input
 /// with RIDEV_DEVNOTIFY as soon as its event loop is created. While a window of the registering
 /// process is in the foreground, Windows bypasses every low-level keyboard hook for the keys
-/// typed into that window — including hooks owned by other processes. For KeyFlow that is
+/// typed into that window â€” including hooks owned by other processes. For KeyFlow that is
 /// fatal: the user clicks Replace (KeyFlow is now in front), presses Win+Q, the hook never sees
 /// it, and Windows runs its own shortcut (Search opens) instead of KeyFlow capturing and
 /// swapping the combination.
@@ -262,8 +266,8 @@ fn window_pid(hwnd: HWND) -> u32 {
 }
 
 /// True when the window belongs to another process, is a real visible top-level app window
-/// with a title, and is not cloaked (a suspended UWP window — Start, Search, Settings on
-/// another virtual desktop, … — is "visible" yet cannot take focus).
+/// with a title, and is not cloaked (a suspended UWP window â€” Start, Search, Settings on
+/// another virtual desktop, â€¦ â€” is "visible" yet cannot take focus).
 fn is_usable_foreign_window(hwnd: HWND) -> bool {
     if hwnd.0.is_null() {
         return false;
@@ -427,7 +431,7 @@ fn tap_key(vk: u16) {
 
 fn send_chord(combo: &str) {
     if let Some((vk, mods)) = parse_combo(combo) {
-        // Explicit left-hand modifier keys, all with scan codes — the most compatible synthesis.
+        // Explicit left-hand modifier keys, all with scan codes â€” the most compatible synthesis.
         let held: Vec<u16> = [
             (M_CTRL, VK_LCONTROL.0),
             (M_ALT, VK_LMENU.0),
@@ -483,7 +487,7 @@ fn send_text(text: &str) {
 }
 
 /// Run/URL action: hand a NUL-terminated path to the shell. (`encode_wide()` does not add
-/// a terminator — without it ShellExecuteW reads past the buffer and usually fails.)
+/// a terminator â€” without it ShellExecuteW reads past the buffer and usually fails.)
 fn shell_open(target: &str) -> isize {
     let wide: Vec<u16> = OsStr::new(target).encode_wide().chain(std::iter::once(0)).collect();
     unsafe {
@@ -694,7 +698,7 @@ fn save_rules(state: &AppState) {
 
 /// Save the current state **without holding the hook's lock while touching the disk**. The
 /// keyboard hook takes the read lock on every key press; if the UI kept the write lock while
-/// a save stalled (slow or full disk), the hook callback would block — and Windows silently
+/// a save stalled (slow or full disk), the hook callback would block â€” and Windows silently
 /// removes low-level hooks whose callback blocks for too long.
 fn persist_state() {
     let snapshot = HOOK_STATE.read().clone();
@@ -733,8 +737,8 @@ impl AppState {
 
     /// Replace the catalog shortcut `original` with the combination `new_vk` + `new_mods`:
     /// the new combination runs `original`, and `original` itself is handed over to the new
-    /// combination — pressing the old shortcut now sends the new one, so it keeps doing what
-    /// the new combination did natively in Windows (Win+Q → Explorer, Win+E → Search).
+    /// combination â€” pressing the old shortcut now sends the new one, so it keeps doing what
+    /// the new combination did natively in Windows (Win+Q â†’ Explorer, Win+E â†’ Search).
     /// Returns `false` when the pressed combination is already the row's shortcut.
     fn apply_replace(&mut self, original: &str, new_vk: u16, new_mods: u16) -> bool {
         let Some((orig_vk, orig_mods)) = parse_combo(original) else {
@@ -810,18 +814,18 @@ fn upsert_rule(rules: &mut Vec<Rule>, rule: Rule) -> bool {
 //  Keyboard hook (WH_KEYBOARD_LL)
 // ---------------------------------------------------------------------------
 //
-//  Why the obvious approach fails for Win+E, Win+R, Win+L, Win+D …:
+//  Why the obvious approach fails for Win+E, Win+R, Win+L, Win+D â€¦:
 //  Windows lets the shell own those combinations the moment it sees the *Win
 //  key-down*. By the time the second key reaches a low-level hook the shell has
 //  already been told "Win is down", so swallowing just that second key does not
 //  stop the built-in action. The hook therefore never lets Windows see the Win
 //  key-down in the first place:
 //
-//    Win down              → held back (swallowed) while any rule or capture can use Win
-//    Win down + key        → rule matches: swallow the key, run the rule. No rule:
+//    Win down              â†’ held back (swallowed) while any rule or capture can use Win
+//    Win down + key        â†’ rule matches: swallow the key, run the rule. No rule:
 //                            replay the held Win-down and let the key through, so the
 //                            native Win+key still works.
-//    Win down + Win up     → nothing was pressed in between: replay a Win tap so the
+//    Win down + Win up     â†’ nothing was pressed in between: replay a Win tap so the
 //                            Start menu still opens.
 //
 //  Modifiers the user is physically holding are released with a synthetic key-up
@@ -837,7 +841,7 @@ static HOOK_STATE: once_cell::sync::Lazy<HookState> = once_cell::sync::Lazy::new
 
 /// Set while the UI waits for the user to press a new hotkey. The hook then records the
 /// next non-modifier key (plus the tracked modifiers) instead of running rules, which is
-/// the only way to capture Win+… combinations that egui never reports.
+/// the only way to capture Win+â€¦ combinations that egui never reports.
 static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Result of a capture: `Some((vk, mods))`; `vk == 0` means the user pressed Esc.
@@ -922,7 +926,7 @@ impl HookCore {
             if bit == M_WIN {
                 return self.on_win(vk, down, was_released, inp);
             }
-            // A modifier arriving while Win is held back (Win+Shift+S, Win+Ctrl+D …) just
+            // A modifier arriving while Win is held back (Win+Shift+S, Win+Ctrl+D â€¦) just
             // passes through: Win stays hidden until the next regular key decides whether
             // the combination is remapped. Windows matches registered Win hotkeys regardless
             // of the order the modifiers arrive in, so flushing Win lazily is still native.
@@ -1042,7 +1046,7 @@ fn dispatch_key(vk: u16, down: bool) -> bool {
                 swallow = true;
             }
             Action::Fire(rule) => {
-                // Launching programs / URLs can take a while (DDE, slow installs …). Windows
+                // Launching programs / URLs can take a while (DDE, slow installs â€¦). Windows
                 // silently removes low-level hooks whose callback blocks for too long, so
                 // those two actions run on a worker thread; key injection stays inline to
                 // keep the order of synthesized input deterministic.
@@ -1110,8 +1114,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
     if code == HC_ACTION as i32 {
         let kbs = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
         // KBDLLHOOKSTRUCT flags: 0x01 = LLKHF_EXTENDED (arrows, Delete, right Ctrl/Alt,
-        // Win, …), 0x10 = LLKHF_INJECTED. Do NOT confuse the two: using 0x01 here made the
-        // hook ignore every extended key — the Win key included — and accept synthesized
+        // Win, â€¦), 0x10 = LLKHF_INJECTED. Do NOT confuse the two: using 0x01 here made the
+        // hook ignore every extended key â€” the Win key included â€” and accept synthesized
         // non-extended keys as if they were physical.
         let injected = (kbs.flags.0 & 0x00000010) != 0;
         // Keys synthesized by KeyFlow itself (a rule's Keys/Text action) are never fed back
@@ -1148,7 +1152,7 @@ const WM_KEYFLOW_REHOOK: u32 = WM_APP + 1;
 
 /// Windows calls the most recently installed low-level keyboard hook first. Another remapper
 /// (an AutoHotkey script with a `$#q::` hotkey, say) can end up in front of KeyFlow after it
-/// reinstalls its own hook, and then it swallows a combination before KeyFlow ever sees it —
+/// reinstalls its own hook, and then it swallows a combination before KeyFlow ever sees it â€”
 /// the other program's action runs instead of KeyFlow capturing the keys or matching a rule.
 /// Reinstalling KeyFlow's hook puts it back at the front of the chain.
 /// Debug builds only: `KEYFLOW_TEST_TRACE=1` logs hook diagnostics to stderr, and
@@ -1342,6 +1346,9 @@ struct KeyFlowApp {
     /// Set once winit's raw input registration has been removed (see
     /// `release_raw_input_registration`). Re-applied on the first frame after the window exists.
     raw_input_released: bool,
+    /// "Start with Windows" toggle state, read from the Run key at startup and changed only
+    /// by the checkbox in the header.
+    autostart: bool,
 }
 
 impl Default for KeyFlowApp {
@@ -1359,6 +1366,7 @@ impl Default for KeyFlowApp {
             custom_value: String::new(),
             notice: None,
             raw_input_released: false,
+            autostart: autostart_enabled(),
         }
     }
 }
@@ -1392,7 +1400,7 @@ impl KeyFlowApp {
                 }
             }
             update::UpdateStatus::Checking => {
-                ui.add_enabled(false, egui::Button::new("Checking…").small());
+                ui.add_enabled(false, egui::Button::new("Checkingâ€¦").small());
             }
             update::UpdateStatus::Available { version, download_url, page_url } => {
                 if ui
@@ -1412,15 +1420,15 @@ impl KeyFlowApp {
             }
             update::UpdateStatus::Downloading { version, done, total } => {
                 let text = if total > 0 {
-                    format!("Updating to {version}… {}%", done.saturating_mul(100) / total)
+                    format!("Updating to {version}â€¦ {}%", done.saturating_mul(100) / total)
                 } else {
-                    format!("Updating to {version}…")
+                    format!("Updating to {version}â€¦")
                 };
                 ui.label(egui::RichText::new(text).small());
                 ctx.request_repaint_after(std::time::Duration::from_millis(120));
             }
             update::UpdateStatus::Installing => {
-                ui.label(egui::RichText::new("Restarting…").small());
+                ui.label(egui::RichText::new("Restartingâ€¦").small());
             }
             update::UpdateStatus::Failed(err) => {
                 if ui
@@ -1519,13 +1527,37 @@ impl KeyFlowApp {
                         persist_state();
                         refresh_hook();
                     }
+                    if ui
+                        .checkbox(&mut self.autostart, "Start with Windows")
+                        .on_hover_text(
+                            "Launch KeyFlow automatically when you sign in to Windows, so your hotkeys work right after every reboot. No administrator rights needed; turn it off again to remove it.",
+                        )
+                        .changed()
+                    {
+                        match set_autostart(self.autostart) {
+                            Ok(()) => {
+                                self.notice = Some(if self.autostart {
+                                    "Start with Windows is on: KeyFlow will launch by itself when you sign in."
+                                        .to_string()
+                                } else {
+                                    "Start with Windows is off: KeyFlow will no longer launch by itself."
+                                        .to_string()
+                                });
+                            }
+                            Err(e) => {
+                                // Put the checkbox back to what Windows actually has.
+                                self.autostart = autostart_enabled();
+                                self.notice = Some(format!("Couldn't change Start with Windows: {e}"));
+                            }
+                        }
+                    }
                     KeyFlowApp::update_ui(ui, ctx);
                 });
             });
             ui.label("Browse real shortcuts by niche, then replace any of them with your own keys.");
             ui.label(
                 egui::RichText::new(
-                    "Closing this window hides KeyFlow to the notification area (tray) — your hotkeys keep working. \
+                    "Closing this window hides KeyFlow to the notification area (tray) â€” your hotkeys keep working. \
                      Left-click the tray icon to reopen, right-click it and choose Quit KeyFlow to exit.",
                 )
                 .small()
@@ -1604,7 +1636,7 @@ impl KeyFlowApp {
                                     .map(|r| combo_to_string(r.trigger_vk, r.trigger_mods))
                             };
                             if let Some(new_combo) = new_combo {
-                                if ui.button("✕ Undo").clicked() {
+                                if ui.button("âœ• Undo").clicked() {
                                     HOOK_STATE.write().undo_replace(cshortcut);
                                     persist_state();
                                 }
@@ -1620,7 +1652,7 @@ impl KeyFlowApp {
                                         .color(egui::Color32::GRAY),
                                 );
                             } else if self.capturing && self.replace_idx == Some(ci) {
-                                ui.label(egui::RichText::new("Press new combo… (Esc cancels)").strong());
+                                ui.label(egui::RichText::new("Press new comboâ€¦ (Esc cancels)").strong());
                             } else if ui.button("Replace").clicked() {
                                 self.notice = None;
                                 self.begin_capture(Some(ci));
@@ -1633,10 +1665,10 @@ impl KeyFlowApp {
 
         ui.separator();
         if self.capturing && self.replace_idx.is_some() {
-            ui.label(egui::RichText::new("Press your new key combination now — Esc cancels.").strong());
+            ui.label(egui::RichText::new("Press your new key combination now â€” Esc cancels.").strong());
         } else {
             ui.label(if self.state.read().enabled {
-                "Pick a shortcut → Replace → press your new keys. The old shortcut takes over the new keys' native action."
+                "Pick a shortcut â†’ Replace â†’ press your new keys. The old shortcut takes over the new keys' native action."
             } else {
                 "Paused"
             });
@@ -1660,7 +1692,7 @@ impl KeyFlowApp {
                     ui.horizontal(|ui| {
                         ui.label("Hotkey:");
                         if self.capturing && self.replace_idx.is_none() {
-                            ui.label(egui::RichText::new("Press your key combination… (Esc cancels)").strong());
+                            ui.label(egui::RichText::new("Press your key combinationâ€¦ (Esc cancels)").strong());
                         } else {
                             let label = if self.hotkey_vk != 0 {
                                 combo_to_string(self.hotkey_vk, self.hotkey_mods)
@@ -1757,7 +1789,7 @@ impl KeyFlowApp {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if rules.is_empty() {
-                        ui.label("No custom hotkeys yet — add one below.");
+                        ui.label("No custom hotkeys yet â€” add one below.");
                     }
                     for (i, rule) in rules.iter().enumerate() {
                         ui.horizontal(|ui| {
@@ -1770,7 +1802,7 @@ impl KeyFlowApp {
                                 RuleAction::Url(u) => format!("Opens link: {}", u),
                             };
                             ui.label(desc);
-                            if ui.button("✕").clicked() {
+                            if ui.button("âœ•").clicked() {
                                 {
                                     let mut st = HOOK_STATE.write();
                                     st.rules.remove(i);
@@ -1810,7 +1842,7 @@ impl eframe::App for KeyFlowApp {
             return;
         }
 
-        // Primary path: the keyboard hook swallows the pressed combination (Win+… included)
+        // Primary path: the keyboard hook swallows the pressed combination (Win+â€¦ included)
         // and leaves the result here. Poll for it while capturing.
         // Take the result out of the mutex first: the guard must be released before
         // finish_capture() runs, because stop_capture() locks CAPTURED again and parking_lot
@@ -1902,6 +1934,125 @@ fn egui_mods_to_mods(mods: &egui::Modifiers) -> u16 {
     if mods.alt { m |= M_ALT; }
     if mods.shift { m |= M_SHIFT; }
     m
+}
+
+// ---------------------------------------------------------------------------
+//  Start with Windows (per-user Run key, no administrator rights needed)
+// ---------------------------------------------------------------------------
+//
+//  The toggle in the header adds/removes a single value under
+//  HKCU\Software\Microsoft\Windows\CurrentVersion\Run. Windows launches that command when
+//  the user signs in, so KeyFlow starts by itself after every reboot. It is stored in the
+//  registry (not only in keyflow.toml) because the command line is what Windows reads.
+
+/// Full path of the running keyflow.exe, without the `\\?\` prefix Windows sometimes adds.
+fn current_exe_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let s = exe.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(stripped) => Some(std::path::PathBuf::from(stripped)),
+        None => Some(exe),
+    }
+}
+
+/// The command stored in the Run key: the exe path in quotes (it may contain spaces).
+fn autostart_command(exe: &std::path::Path) -> String {
+    format!("\"{}\"", exe.display())
+}
+
+/// True when a Run-key value launches `exe`. Tolerates missing quotes, different case and
+/// forward slashes, so an entry written by hand or by an installer still counts as "on".
+fn autostart_matches(value: &str, exe: &std::path::Path) -> bool {
+    let norm = |s: &str| s.trim().trim_matches('"').replace('/', "\\").to_lowercase();
+    let v = norm(value);
+    if v.is_empty() {
+        return false;
+    }
+    let e = norm(&exe.to_string_lossy());
+    // An entry may carry arguments ("C:\...\keyflow.exe" --minimized): ignore everything
+    // after the closing quote of the exe path.
+    let v_exe = if let Some(stripped) = v.strip_prefix('"') {
+        stripped.split('"').next().unwrap_or("").to_string()
+    } else if let Some(idx) = v.find(".exe") {
+        v[..idx + 4].to_string()
+    } else {
+        v.clone()
+    };
+    v_exe == e
+}
+
+/// True when the current exe is registered to start with Windows.
+fn autostart_enabled() -> bool {
+    let Some(exe) = current_exe_path() else {
+        return false;
+    };
+    let mut buf = [0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    unsafe {
+        let r = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            w!("KeyFlow"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut size),
+        );
+        if r.0 != 0 {
+            return false;
+        }
+    }
+    let len = (size as usize / 2).saturating_sub(1).min(buf.len());
+    let value = String::from_utf16_lossy(&buf[..len]);
+    autostart_matches(&value, &exe)
+}
+
+/// Add or remove the Run-key entry for the current exe. Registry errors are returned as a
+/// readable message; nothing is written to keyflow.toml.
+fn set_autostart(on: bool) -> Result<(), String> {
+    unsafe {
+        let mut key = HKEY::default();
+        let err = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Run"),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        );
+        if err.0 != 0 {
+            return Err(format!("couldn't open the Windows startup list (error {})", err.0));
+        }
+        let result = if on {
+            let Some(exe) = current_exe_path() else {
+                let _ = RegCloseKey(key);
+                return Err("couldn't locate keyflow.exe".to_string());
+            };
+            let cmd = autostart_command(&exe);
+            // REG_SZ: UTF-16 code units, NUL-terminated. The size passed to the API is in
+            // bytes and includes the terminator.
+            let data: Vec<u8> = cmd.encode_utf16().chain(std::iter::once(0)).flat_map(|u| u.to_le_bytes()).collect();
+            let r = RegSetValueExW(key, w!("KeyFlow"), None, REG_SZ, Some(&data));
+            if r.0 != 0 {
+                Err(format!("couldn't add KeyFlow to the Windows startup list (error {})", r.0))
+            } else {
+                Ok(())
+            }
+        } else {
+            let r = RegDeleteValueW(key, w!("KeyFlow"));
+            // Deleting a value that isn't there is not an error for the toggle: it is off.
+            if r.0 != 0 && r.0 != 2 {
+                Err(format!("couldn't remove KeyFlow from the Windows startup list (error {})", r.0))
+            } else {
+                Ok(())
+            }
+        };
+        let _ = RegCloseKey(key);
+        result
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2479,7 +2630,7 @@ mod tests {
 
     #[test]
     fn physical_key_up_of_a_forced_released_modifier_is_swallowed() {
-        let rules = vec![rule(M_ALT, 0x78, keys("Ctrl+T"))]; // Alt+F9 → Ctrl+T
+        let rules = vec![rule(M_ALT, 0x78, keys("Ctrl+T"))]; // Alt+F9 â†’ Ctrl+T
         let i = inp(&rules, true, false);
         let mut c = HookCore::default();
         let got = run(&mut c, &i, &[(LALT, true), (0x78, true), (0x78, false), (LALT, false)]);
@@ -2537,9 +2688,9 @@ mod tests {
         let mut st = AppState::default();
         assert!(st.apply_replace("Win+E", 0x51, M_WIN));
         assert_eq!(st.rules.len(), 2);
-        // Win+Q now runs Explorer…
+        // Win+Q now runs Explorerâ€¦
         assert!(st.rules.contains(&rule(M_WIN, 0x51, keys("Win+E"))));
-        // …and Win+E sends Win+Q instead, so it keeps Win+Q's native Windows action (Search).
+        // â€¦and Win+E sends Win+Q instead, so it keeps Win+Q's native Windows action (Search).
         assert!(st.rules.contains(&rule(M_WIN, 0x45, keys("Win+Q"))));
         assert_eq!(
             st.replace_for("Win+E"),
@@ -2555,6 +2706,28 @@ mod tests {
         let mut core = HookCore::default();
         let e = run(&mut core, &i, &[(LWIN, true), (E, true)]);
         assert_eq!(e[1], vec![Action::Fire(rule(M_WIN, E, keys("Win+Q")))]);
+    }
+
+    #[test]
+    fn autostart_entry_matches_the_exe_in_any_reasonable_spelling() {
+        let exe = std::path::Path::new(r"C:\Users\jawad\Downloads\keyflow.exe");
+        assert!(autostart_matches(r#""C:\Users\jawad\Downloads\keyflow.exe""#, exe));
+        assert!(autostart_matches(r"C:\Users\jawad\Downloads\keyflow.exe", exe));
+        assert!(autostart_matches(r#""c:\users\JAWAD\downloads\KeyFlow.exe""#, exe));
+        assert!(autostart_matches(r#""C:/Users/jawad/Downloads/keyflow.exe""#, exe));
+        // Arguments after the path still belong to the same entry.
+        assert!(autostart_matches(r#""C:\Users\jawad\Downloads\keyflow.exe" --minimized"#, exe));
+        // A different exe or an empty value is not "on" for this copy.
+        assert!(!autostart_matches(r#""C:\KeyFlow\KeyFlow.exe""#, exe));
+        assert!(!autostart_matches("", exe));
+        assert!(autostart_matches(r#"  "C:\Users\jawad\Downloads\keyflow.exe"  "#, exe));
+    }
+
+    #[test]
+    fn autostart_command_quotes_the_path() {
+        let exe = std::path::Path::new(r"C:\Program Files\KeyFlow\keyflow.exe");
+        assert_eq!(autostart_command(exe), r#""C:\Program Files\KeyFlow\keyflow.exe""#);
+        assert!(autostart_matches(&autostart_command(exe), exe));
     }
 
     #[test]
