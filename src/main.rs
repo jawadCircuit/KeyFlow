@@ -57,10 +57,24 @@ struct Rule {
     action: RuleAction,
 }
 
+/// One **Replace shortcuts** action: the catalog shortcut `original` (e.g. "Win+E") is
+/// replaced by the combination `trigger_vk` + `trigger_mods` (e.g. Win+Q). Remembered so
+/// the tab can show the right row as Replaced and Undo can tell the two rules of a swap
+/// (`Win+Q → Win+E` and `Win+E → Win+Q`) apart from a replacement of the other side.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+struct Replace {
+    original: String,
+    trigger_vk: u16,
+    trigger_mods: u16,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct AppState {
+    // (Clone: the UI edits a snapshot, releases the lock, then saves it — see persist_state.)
     rules: Vec<Rule>,
     enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replaces: Vec<Replace>,
 }
 
 impl Default for AppState {
@@ -68,6 +82,7 @@ impl Default for AppState {
         Self {
             rules: Vec::new(),
             enabled: true,
+            replaces: Vec::new(),
         }
     }
 }
@@ -182,6 +197,11 @@ fn is_extended_vk(vk: u16) -> bool {
     matches!(vk, 0x21..=0x28 | 0x2C..=0x2E | 0x5B..=0x5D | 0x6F | 0x90 | 0xA3 | 0xA5)
 }
 
+/// `dwExtraInfo` stamped on every key event KeyFlow synthesizes. The hook skips these even
+/// in debug test mode, so a rule's own action keys reach the system instead of re-entering
+/// KeyFlow's state machine (release builds ignore all injected input anyway).
+const OWN_INPUT_TAG: usize = 0x4B46_4C57; // "KFLW"
+
 /// One keyboard event for SendInput, with the scan code derived from the virtual key.
 fn key_input(vk: u16, up: bool) -> INPUT {
     let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
@@ -195,7 +215,7 @@ fn key_input(vk: u16, up: bool) -> INPUT {
                 wVk: VIRTUAL_KEY(vk),
                 wScan: scan,
                 dwFlags: KEYBD_EVENT_FLAGS(flags),
-                dwExtraInfo: 0,
+                dwExtraInfo: OWN_INPUT_TAG,
                 time: 0,
             },
         },
@@ -253,7 +273,7 @@ fn send_text(text: &str) {
                         wVk: VIRTUAL_KEY(0),
                         wScan: *unit,
                         dwFlags: KEYBD_EVENT_FLAGS(0x0004),
-                        dwExtraInfo: 0,
+                        dwExtraInfo: OWN_INPUT_TAG,
                         time: 0,
                     };
                     let up = KEYBDINPUT { dwFlags: KEYBD_EVENT_FLAGS(0x0004 | 0x0002), ..down };
@@ -461,7 +481,10 @@ fn load_rules() -> AppState {
     let path = config_path();
     match std::fs::read_to_string(&path) {
         Ok(content) => match toml::from_str::<AppState>(&content) {
-            Ok(state) => state,
+            Ok(mut state) => {
+                prune_replaces(&mut state);
+                state
+            }
             Err(_) => AppState::default(),
         },
         Err(_) => AppState::default(),
@@ -475,12 +498,103 @@ fn save_rules(state: &AppState) {
     }
 }
 
+/// Save the current state **without holding the hook's lock while touching the disk**. The
+/// keyboard hook takes the read lock on every key press; if the UI kept the write lock while
+/// a save stalled (slow or full disk), the hook callback would block — and Windows silently
+/// removes low-level hooks whose callback blocks for too long.
+fn persist_state() {
+    let snapshot = HOOK_STATE.read().clone();
+    save_rules(&snapshot);
+}
+
 fn find_rule_for(rules: &[Rule], vk: u16, mods: u16) -> Option<usize> {
     rules.iter().position(|r| r.vk == vk && r.mods == mods)
 }
 
-fn find_rule_by_action(rules: &[Rule], action: &RuleAction) -> Option<usize> {
-    rules.iter().position(|r| r.action == *action)
+/// Drop Replace records whose rule was deleted some other way (Custom keys tab, edited toml).
+fn prune_replaces(state: &mut AppState) {
+    let AppState { rules, replaces, .. } = state;
+    replaces.retain(|r| {
+        rules.iter().any(|rule| {
+            rule.vk == r.trigger_vk
+                && rule.mods == r.trigger_mods
+                && rule.action == RuleAction::Keys(r.original.clone())
+        })
+    });
+}
+
+impl AppState {
+    /// The Replace recorded for the catalog shortcut `original` (e.g. "Win+E"), while the
+    /// rule it created still exists.
+    fn replace_for(&self, original: &str) -> Option<&Replace> {
+        let action = RuleAction::Keys(original.to_string());
+        self.replaces.iter().find(|r| {
+            r.original == original
+                && self
+                    .rules
+                    .iter()
+                    .any(|rule| rule.vk == r.trigger_vk && rule.mods == r.trigger_mods && rule.action == action)
+        })
+    }
+
+    /// Replace the catalog shortcut `original` with the combination `new_vk` + `new_mods`:
+    /// the new combination runs `original`, and `original` itself is handed over to the new
+    /// combination — pressing the old shortcut now sends the new one, so it keeps doing what
+    /// the new combination did natively in Windows (Win+Q → Explorer, Win+E → Search).
+    /// Returns `false` when the pressed combination is already the row's shortcut.
+    fn apply_replace(&mut self, original: &str, new_vk: u16, new_mods: u16) -> bool {
+        let Some((orig_vk, orig_mods)) = parse_combo(original) else {
+            return false;
+        };
+        if orig_vk == new_vk && orig_mods == new_mods {
+            return false;
+        }
+        // An older record for this shortcut is superseded by the rules written below.
+        self.replaces.retain(|r| r.original != original);
+        upsert_rule(
+            &mut self.rules,
+            Rule { vk: new_vk, mods: new_mods, action: RuleAction::Keys(original.to_string()) },
+        );
+        let new_combo = combo_to_string(new_vk, new_mods);
+        // Hand the old shortcut over when KeyFlow can synthesize the new combination.
+        if parse_combo(&new_combo).is_some() {
+            upsert_rule(
+                &mut self.rules,
+                Rule { vk: orig_vk, mods: orig_mods, action: RuleAction::Keys(new_combo) },
+            );
+        }
+        self.replaces.push(Replace {
+            original: original.to_string(),
+            trigger_vk: new_vk,
+            trigger_mods: new_mods,
+        });
+        true
+    }
+
+    /// Undo a Replace: drop the rule that runs `original` from its new combination and the
+    /// hand-over rule on `original` itself. Returns `false` when nothing was replaced.
+    fn undo_replace(&mut self, original: &str) -> bool {
+        let Some(idx) = self.replaces.iter().position(|r| r.original == original) else {
+            return false;
+        };
+        let rep = self.replaces.remove(idx);
+        let action = RuleAction::Keys(original.to_string());
+        if let Some(ri) = self.rules.iter().position(|r| {
+            r.vk == rep.trigger_vk && r.mods == rep.trigger_mods && r.action == action
+        }) {
+            self.rules.remove(ri);
+        }
+        if let Some((orig_vk, orig_mods)) = parse_combo(original) {
+            let handover = RuleAction::Keys(combo_to_string(rep.trigger_vk, rep.trigger_mods));
+            if let Some(si) = self.rules.iter().position(|r| {
+                r.vk == orig_vk && r.mods == orig_mods && r.action == handover
+            }) {
+                self.rules.remove(si);
+            }
+        }
+        prune_replaces(self);
+        true
+    }
 }
 
 /// Add `rule`, or overwrite the existing rule that uses the same trigger (vk + mods).
@@ -784,6 +898,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
     w_param: WPARAM,
     l_param: LPARAM,
 ) -> LRESULT {
+    #[cfg(debug_assertions)]
+    if test_tracing() {
+        test_trace(&format!("hookproc entry code={code}"));
+    }
     if code == HC_ACTION as i32 {
         let kbs = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
         // KBDLLHOOKSTRUCT flags: 0x01 = LLKHF_EXTENDED (arrows, Delete, right Ctrl/Alt,
@@ -791,6 +909,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
         // hook ignore every extended key — the Win key included — and accept synthesized
         // non-extended keys as if they were physical.
         let injected = (kbs.flags.0 & 0x00000010) != 0;
+        // Keys synthesized by KeyFlow itself (a rule's Keys/Text action) are never fed back
+        // into the state machine, even when debug test mode accepts other injected input.
+        let own = kbs.dwExtraInfo == OWN_INPUT_TAG;
         let vk = kbs.vkCode as u16;
         let down = w_param.0 == WM_KEYDOWN as usize || w_param.0 == WM_SYSKEYDOWN as usize;
         #[cfg(debug_assertions)]
@@ -800,7 +921,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 test_accepts_injected()
             ));
         }
-        if !injected || test_accepts_injected() {
+        if (!injected || test_accepts_injected()) && !own {
             let swallowed = dispatch_key(vk, down);
             #[cfg(debug_assertions)]
             if test_tracing() {
@@ -826,17 +947,40 @@ const WM_KEYFLOW_REHOOK: u32 = WM_APP + 1;
 /// the other program's action runs instead of KeyFlow capturing the keys or matching a rule.
 /// Reinstalling KeyFlow's hook puts it back at the front of the chain.
 /// Debug builds only: `KEYFLOW_TEST_TRACE=1` logs hook diagnostics to stderr, and
-/// `KEYFLOW_TEST_TRACE_FILE=<path>` appends the same lines to a file (unbuffered per line,
-/// so the log can be read while the process is still running).
+/// `KEYFLOW_TEST_TRACE_FILE=<path>` appends the same lines to a file. Trace lines are
+/// buffered in memory and written by a separate logger thread (see `spawn_trace_writer`),
+/// flushed every 40 ms. The hook callback must never touch the disk itself: a slow write
+/// inside it can exceed Windows' low-level hook timeout, after which Windows silently drops
+/// the hook (which made capture go deaf for a second or two in tests).
+#[cfg(debug_assertions)]
+static TEST_TRACE: once_cell::sync::Lazy<(std::time::Instant, parking_lot::Mutex<Vec<String>>)> =
+    once_cell::sync::Lazy::new(|| (std::time::Instant::now(), parking_lot::Mutex::new(Vec::new())));
+
 #[cfg(debug_assertions)]
 fn test_trace(msg: &str) {
+    let (start, lines) = &*TEST_TRACE;
+    lines.lock().push(format!("[{:>6}ms] {msg}", start.elapsed().as_millis()));
+}
+
+/// Debug builds only: drains `test_trace` lines to stderr and `KEYFLOW_TEST_TRACE_FILE`.
+#[cfg(debug_assertions)]
+fn spawn_trace_writer() {
     use std::io::Write;
-    if let Some(path) = std::env::var_os("KEYFLOW_TEST_TRACE_FILE") {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(f, "{msg}");
+    let path = std::env::var_os("KEYFLOW_TEST_TRACE_FILE");
+    thread::spawn(move || loop {
+        thread::sleep(std::time::Duration::from_millis(40));
+        let lines = std::mem::take(&mut *TEST_TRACE.1.lock());
+        if lines.is_empty() {
+            continue;
         }
-    }
-    eprintln!("{msg}");
+        let batch = lines.join("\n") + "\n";
+        if let Some(p) = &path {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                let _ = f.write_all(batch.as_bytes());
+            }
+        }
+        let _ = std::io::stderr().write_all(batch.as_bytes());
+    });
 }
 
 #[cfg(debug_assertions)]
@@ -1112,15 +1256,24 @@ impl KeyFlowApp {
             return;
         }
         if let Some(ci) = self.replace_idx {
-            let target_action = RuleAction::Keys(CATALOG[ci].2.to_string());
-            {
+            let row_name = CATALOG[ci].1;
+            let original = CATALOG[ci].2;
+            let new_combo = combo_to_string(vk, mods);
+            let changed = {
                 let mut st = HOOK_STATE.write();
-                if let Some(idx) = find_rule_for(&st.rules, vk, mods) {
-                    st.rules.remove(idx);
-                }
-                st.rules.push(Rule { vk, mods, action: target_action });
-                save_rules(&st);
+                st.apply_replace(original, vk, mods)
+            };
+            if changed {
+                persist_state();
             }
+            self.notice = Some(if changed {
+                format!(
+                    "{new_combo} now runs \"{row_name}\". {original} now sends {new_combo}, \
+                     so the old shortcut does what {new_combo} did natively in Windows."
+                )
+            } else {
+                format!("Nothing changed: {original} is already the shortcut for \"{row_name}\".")
+            });
             // A new rule should get first pick of its keys even if another remapper's hook
             // was ahead of ours when the capture started.
             refresh_hook();
@@ -1145,8 +1298,8 @@ impl KeyFlowApp {
                         {
                             let mut s = self.state.write();
                             s.enabled = !s.enabled;
-                            save_rules(&s);
                         }
+                        persist_state();
                         refresh_hook();
                     }
                     KeyFlowApp::update_ui(ui, ctx);
@@ -1157,11 +1310,13 @@ impl KeyFlowApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if ui.selectable_label(self.tab == 0, "Replace shortcuts").clicked() {
+                if ui.selectable_label(self.tab == 0, "Replace shortcuts").clicked() && self.tab != 0 {
                     self.tab = 0;
+                    self.notice = None;
                 }
-                if ui.selectable_label(self.tab == 1, "Custom keys").clicked() {
+                if ui.selectable_label(self.tab == 1, "Custom keys").clicked() && self.tab != 1 {
                     self.tab = 1;
+                    self.notice = None;
                 }
             });
             ui.separator();
@@ -1217,21 +1372,32 @@ impl KeyFlowApp {
                             ui.label(egui::RichText::new(CATALOG[ci].0).small().color(egui::Color32::GRAY));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let target_action = RuleAction::Keys(cshortcut.to_string());
-                            let state = self.state.read();
-                            let replaced = find_rule_by_action(&state.rules, &target_action).is_some();
-                            drop(state);
-                            if replaced {
+                            let new_combo = {
+                                let state = self.state.read();
+                                state
+                                    .replace_for(cshortcut)
+                                    .map(|r| combo_to_string(r.trigger_vk, r.trigger_mods))
+                            };
+                            if let Some(new_combo) = new_combo {
                                 if ui.button("✕ Undo").clicked() {
-                                    let idx = find_rule_by_action(&HOOK_STATE.read().rules, &target_action).unwrap();
-                                    let mut st = HOOK_STATE.write();
-                                    st.rules.remove(idx);
-                                    save_rules(&st);
+                                    HOOK_STATE.write().undo_replace(cshortcut);
+                                    persist_state();
                                 }
-                                ui.label(egui::RichText::new("Replaced").color(egui::Color32::GREEN));
+                                ui.label(egui::RichText::new("Replaced").color(egui::Color32::GREEN))
+                                    .on_hover_text(format!(
+                                        "{new_combo} runs \"{cname}\" now.\n\
+                                         {cshortcut} sends {new_combo}, so the old shortcut does what \
+                                         {new_combo} did natively in Windows before the replace."
+                                    ));
+                                ui.label(
+                                    egui::RichText::new(format!("with {new_combo}"))
+                                        .small()
+                                        .color(egui::Color32::GRAY),
+                                );
                             } else if self.capturing && self.replace_idx == Some(ci) {
                                 ui.label(egui::RichText::new("Press new combo… (Esc cancels)").strong());
                             } else if ui.button("Replace").clicked() {
+                                self.notice = None;
                                 self.begin_capture(Some(ci));
                             }
                         });
@@ -1245,10 +1411,13 @@ impl KeyFlowApp {
             ui.label(egui::RichText::new("Press your new key combination now — Esc cancels.").strong());
         } else {
             ui.label(if self.state.read().enabled {
-                "Pick a shortcut → Replace → press your new keys"
+                "Pick a shortcut → Replace → press your new keys. The old shortcut takes over the new keys' native action."
             } else {
                 "Paused"
             });
+        }
+        if let Some(msg) = &self.notice {
+            ui.label(egui::RichText::new(msg).color(egui::Color32::from_rgb(140, 200, 140)));
         }
     }
 
@@ -1322,9 +1491,10 @@ impl KeyFlowApp {
                                     // A trigger can only have one rule: assigning a combination that is
                                     // already in the list overrides it instead of being silently ignored.
                                     let overridden = upsert_rule(&mut st.rules, rule);
-                                    save_rules(&st);
+                                    prune_replaces(&mut st);
                                     overridden
                                 };
+                                persist_state();
                                 // Saving a rule is also the moment to get in front of any other
                                 // remapper's hook, so the new rule wins its keys from now on.
                                 refresh_hook();
@@ -1376,9 +1546,12 @@ impl KeyFlowApp {
                             };
                             ui.label(desc);
                             if ui.button("✕").clicked() {
-                                let mut st = HOOK_STATE.write();
-                                st.rules.remove(i);
-                                save_rules(&st);
+                                {
+                                    let mut st = HOOK_STATE.write();
+                                    st.rules.remove(i);
+                                    prune_replaces(&mut st);
+                                }
+                                persist_state();
                             }
                         });
                         ui.separator();
@@ -1502,6 +1675,11 @@ fn main() -> eframe::Result {
     thread::spawn(move || {
         hook_thread();
     });
+
+    #[cfg(debug_assertions)]
+    if test_tracing() {
+        spawn_trace_writer();
+    }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1772,5 +1950,111 @@ mod tests {
         assert!(!replaced);
         assert_eq!(rules.len(), 2);
         assert_eq!(find_rule_for(&rules, 0x73, M_ALT), Some(1));
+    }
+
+    #[test]
+    fn every_catalog_shortcut_can_be_synthesized() {
+        // Replace relies on parse_combo for both sides of the swap.
+        for (cat, name, shortcut) in CATALOG {
+            assert!(parse_combo(shortcut).is_some(), "{cat}/{name}: {shortcut:?} does not parse");
+        }
+    }
+
+    #[test]
+    fn replace_swaps_the_original_shortcut() {
+        // Pick "Open File Explorer" (Win+E), press Win+Q.
+        let mut st = AppState::default();
+        assert!(st.apply_replace("Win+E", 0x51, M_WIN));
+        assert_eq!(st.rules.len(), 2);
+        // Win+Q now runs Explorer…
+        assert!(st.rules.contains(&rule(M_WIN, 0x51, keys("Win+E"))));
+        // …and Win+E sends Win+Q instead, so it keeps Win+Q's native Windows action (Search).
+        assert!(st.rules.contains(&rule(M_WIN, 0x45, keys("Win+Q"))));
+        assert_eq!(
+            st.replace_for("Win+E"),
+            Some(&Replace { original: "Win+E".into(), trigger_vk: 0x51, trigger_mods: M_WIN })
+        );
+        assert_eq!(st.replace_for("Win+Q"), None);
+
+        // The hook fires the right rule for each physical combination.
+        let i = inp(&st.rules, true, false);
+        let mut core = HookCore::default();
+        let q = run(&mut core, &i, &[(LWIN, true), (0x51, true)]);
+        assert_eq!(q[1], vec![Action::Fire(rule(M_WIN, 0x51, keys("Win+E")))]);
+        let mut core = HookCore::default();
+        let e = run(&mut core, &i, &[(LWIN, true), (E, true)]);
+        assert_eq!(e[1], vec![Action::Fire(rule(M_WIN, E, keys("Win+Q")))]);
+    }
+
+    #[test]
+    fn replace_with_the_same_combo_changes_nothing() {
+        let mut st = AppState::default();
+        assert!(!st.apply_replace("Win+E", E, M_WIN));
+        assert!(st.rules.is_empty());
+        assert!(st.replaces.is_empty());
+    }
+
+    #[test]
+    fn replace_overwrites_a_rule_already_on_the_new_combo() {
+        let mut st = AppState { rules: vec![rule(M_WIN, 0x51, RuleAction::Toggle)], ..Default::default() };
+        assert!(st.apply_replace("Win+E", 0x51, M_WIN));
+        assert_eq!(st.rules.len(), 2);
+        assert!(st.rules.contains(&rule(M_WIN, 0x51, keys("Win+E"))));
+        assert!(st.rules.contains(&rule(M_WIN, 0x45, keys("Win+Q"))));
+    }
+
+    #[test]
+    fn undo_replace_removes_both_sides_of_the_swap() {
+        let mut st = AppState { rules: vec![rule(M_ALT, 0x73, RuleAction::Toggle)], ..Default::default() };
+        assert!(st.apply_replace("Win+E", 0x51, M_WIN));
+        assert_eq!(st.rules.len(), 3);
+        assert!(st.undo_replace("Win+E"));
+        assert_eq!(st.rules, vec![rule(M_ALT, 0x73, RuleAction::Toggle)]);
+        assert!(st.replaces.is_empty());
+        // Nothing left to undo.
+        assert!(!st.undo_replace("Win+E"));
+    }
+
+    #[test]
+    fn replacing_a_catalog_shortcut_with_another_catalog_shortcut_swaps_them() {
+        // Replace "Search" (Win+S) with Win+E: Win+E opens Search, Win+S opens Explorer.
+        let mut st = AppState::default();
+        assert!(st.apply_replace("Win+S", E, M_WIN));
+        assert!(st.rules.contains(&rule(M_WIN, E, keys("Win+S"))));
+        assert!(st.rules.contains(&rule(M_WIN, S, keys("Win+E"))));
+        // Only the row that was actually replaced shows as Replaced, not the other side.
+        assert_eq!(
+            st.replace_for("Win+S"),
+            Some(&Replace { original: "Win+S".into(), trigger_vk: E, trigger_mods: M_WIN })
+        );
+        assert_eq!(st.replace_for("Win+E"), None);
+        // Undo of the replaced row leaves the other side untouched (it is part of the swap).
+        assert!(st.undo_replace("Win+S"));
+        assert!(st.rules.is_empty());
+    }
+
+    #[test]
+    fn replaces_are_forgotten_when_their_rule_is_deleted_elsewhere() {
+        let mut st = AppState::default();
+        assert!(st.apply_replace("Win+E", 0x51, M_WIN));
+        // Delete the Win+Q rule from the Custom keys tab.
+        let i = find_rule_for(&st.rules, 0x51, M_WIN).unwrap();
+        st.rules.remove(i);
+        prune_replaces(&mut st);
+        assert!(st.replaces.is_empty());
+        assert_eq!(st.replace_for("Win+E"), None);
+    }
+
+    #[test]
+    fn replaces_round_trip_through_toml() {
+        let mut st = AppState::default();
+        assert!(st.apply_replace("Win+E", 0x51, M_WIN));
+        let text = toml::to_string(&st).unwrap();
+        let back: AppState = toml::from_str(&text).unwrap();
+        assert_eq!(back.rules, st.rules);
+        assert_eq!(back.replaces, st.replaces);
+        // Older config files without `replaces` still load.
+        let old: AppState = toml::from_str("rules = []\nenabled = true\n").unwrap();
+        assert!(old.replaces.is_empty());
     }
 }
