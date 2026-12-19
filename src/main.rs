@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::thread;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
@@ -228,70 +229,152 @@ fn release_raw_input_registration() {
 /// and to retarget key/text actions when KeyFlow is still the window in front.
 static LAST_FOREIGN_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 
-/// Polls the foreground window so KeyFlow always knows which other window the user came from.
+/// Window classes that belong to the shell/desktop rather than to an app the user works in.
+/// They are never chosen as a place to send keys: activating Start, Search or the desktop
+/// leaves KeyFlow effectively in front again, and the next Alt+F4 would land on KeyFlow.
+const SHELL_WINDOW_CLASSES: &[&str] = &[
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Windows.UI.Core.CoreWindow",
+    "ApplicationManager_ImmersiveShellWindow",
+    "ForegroundStaging",
+    "MultitaskingViewFrame",
+    "XamlExplorerHostIslandWindow",
+    "TaskListThumbnailWnd",
+    "SysShadow",
+];
+
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+/// True when the window belongs to another process, is a real visible top-level app window
+/// with a title, and is not cloaked (a suspended UWP window — Start, Search, Settings on
+/// another virtual desktop, … — is "visible" yet cannot take focus).
+fn is_usable_foreign_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let pid = window_pid(hwnd);
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let mut cloaked: u32 = 0;
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return false;
+        }
+        // Owned windows (dialogs, tooltips) follow their owner; the owner is the real window.
+        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+            if !owner.0.is_null() {
+                return false;
+            }
+        }
+        if GetWindowTextLengthW(hwnd) == 0 {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut buf).max(0) as usize;
+        let class = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+        !SHELL_WINDOW_CLASSES.contains(&class.as_str())
+    }
+}
+
+/// Polls the foreground window so KeyFlow always knows which other app window the user came
+/// from. Only real app windows are remembered, so a flash of Start / Search / the desktop
+/// does not erase the window the user was actually working in.
 fn track_foreign_foreground() {
-    let me = std::process::id();
     thread::spawn(move || loop {
         thread::sleep(std::time::Duration::from_millis(40));
-        unsafe {
-            let hwnd = GetForegroundWindow();
-            if hwnd.0.is_null() {
-                continue;
-            }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid != 0 && pid != me && IsWindow(Some(hwnd)).as_bool() {
-                LAST_FOREIGN_FOREGROUND.store(hwnd.0 as isize, Ordering::Relaxed);
-            }
+        let hwnd = unsafe { GetForegroundWindow() };
+        if is_usable_foreign_window(hwnd) {
+            LAST_FOREIGN_FOREGROUND.store(hwnd.0 as isize, Ordering::Relaxed);
         }
     });
 }
 
 /// True when the window in front belongs to KeyFlow itself.
 fn keyflow_is_foreground() -> bool {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            return false;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        pid == std::process::id()
-    }
+    let hwnd = unsafe { GetForegroundWindow() };
+    !hwnd.0.is_null() && window_pid(hwnd) == std::process::id()
 }
 
-/// If KeyFlow is the window in front, give focus back to the last other window the user had.
-fn hand_focus_back_to_previous_window() {
-    if !keyflow_is_foreground() {
-        return;
+/// Topmost app window (in Z-order, i.e. the first one behind KeyFlow) that is not in `skip`.
+fn find_foreign_window(skip: &[isize]) -> Option<HWND> {
+    struct Ctx<'a> {
+        skip: &'a [isize],
+        found: Option<HWND>,
     }
-    let prev = LAST_FOREIGN_FOREGROUND.load(Ordering::Relaxed);
-    if prev == 0 {
-        return;
-    }
-    let hwnd = HWND(prev as *mut core::ffi::c_void);
-    unsafe {
-        if IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() {
-            let _ = SetForegroundWindow(hwnd);
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+        if ctx.skip.contains(&(hwnd.0 as isize)) || !is_usable_foreign_window(hwnd) {
+            return BOOL(1); // keep looking
         }
+        ctx.found = Some(hwnd);
+        BOOL(0) // stop
     }
+    let mut ctx = Ctx { skip, found: None };
+    unsafe {
+        let _ = EnumWindows(Some(visit), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.found
 }
 
-/// KeyFlow must never be the target of its own key/text action. Called right before the keys
-/// of a rule are synthesized: if KeyFlow is still in front, hand focus back to the previous
-/// window and give Windows a moment to switch before the keys go out.
-fn retarget_if_self_in_front() {
-    if !keyflow_is_foreground() {
-        return;
+/// The window to hand focus to: the last app window the user had in front if it is still a
+/// usable window, otherwise the topmost usable app window behind KeyFlow. Never KeyFlow itself
+/// and never the desktop / Start / Search.
+fn focus_target(skip: &[isize]) -> Option<HWND> {
+    let prev = HWND(LAST_FOREIGN_FOREGROUND.load(Ordering::Relaxed) as *mut core::ffi::c_void);
+    if !skip.contains(&(prev.0 as isize)) && is_usable_foreign_window(prev) {
+        return Some(prev);
     }
-    hand_focus_back_to_previous_window();
-    // Keep the wait short: this runs inside the keyboard hook callback.
-    for _ in 0..10 {
-        if !keyflow_is_foreground() {
+    find_foreign_window(skip)
+}
+
+/// Hand focus from KeyFlow to another window, verifying that the switch really happened.
+/// Tries the remembered previous window first, then the topmost app window behind KeyFlow
+/// (the remembered one may have been closed, or may be a window that cannot take focus).
+/// Returns true when KeyFlow is no longer the foreground window (or never was).
+fn hand_focus_back_to_previous_window() -> bool {
+    if !keyflow_is_foreground() {
+        return true;
+    }
+    let mut tried: Vec<isize> = Vec::new();
+    // Keep the waits short: this can run inside the keyboard hook callback, and Windows drops
+    // low-level hooks whose callback blocks for too long.
+    for _ in 0..3 {
+        let Some(target) = focus_target(&tried) else {
             break;
+        };
+        tried.push(target.0 as isize);
+        unsafe {
+            let _ = SetForegroundWindow(target);
         }
-        thread::sleep(std::time::Duration::from_millis(5));
+        for _ in 0..10 {
+            if !keyflow_is_foreground() {
+                return true;
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
+    !keyflow_is_foreground()
 }
 
 /// Virtual keys that are "extended" (E0-prefixed on the wire). Without KEYEVENTF_EXTENDEDKEY
@@ -966,10 +1049,16 @@ fn dispatch_key(vk: u16, down: bool) -> bool {
                     }
                     // Keys/Text go to whatever window is in front; never let that be KeyFlow's
                     // own window (after a Replace on "Close window", Win+Q sends Alt+F4).
-                    if matches!(rule.action, RuleAction::Keys(_) | RuleAction::Text(_)) {
-                        retarget_if_self_in_front();
+                    // If no other window can take focus, the action is dropped rather than
+                    // letting it act on KeyFlow itself.
+                    let safe_to_send = if matches!(rule.action, RuleAction::Keys(_) | RuleAction::Text(_)) {
+                        hand_focus_back_to_previous_window()
+                    } else {
+                        true
+                    };
+                    if safe_to_send {
+                        execute_action(&rule.action);
                     }
-                    execute_action(&rule.action);
                     if matches!(rule.action, RuleAction::Toggle) {
                         let mut st = HOOK_STATE.write();
                         st.enabled = !st.enabled;
@@ -2191,6 +2280,13 @@ mod tests {
         release_raw_input_registration();
         release_raw_input_registration();
         let _ = keyflow_is_foreground();
-        hand_focus_back_to_previous_window();
+        let _ = hand_focus_back_to_previous_window();
+        // Whatever window is chosen as a focus target must belong to another process.
+        if let Some(h) = find_foreign_window(&[]) {
+            assert_ne!(window_pid(h), std::process::id());
+        }
+        for &class in SHELL_WINDOW_CLASSES {
+            assert!(!class.is_empty());
+        }
     }
 }

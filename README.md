@@ -4,7 +4,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-edition%202024-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](#requirements)
-[![Status](https://img.shields.io/badge/status-beta%20%C2%B7%20v0.6.4-e0a020)](#known-limitations)
+[![Status](https://img.shields.io/badge/status-beta%20%C2%B7%20v0.6.5-e0a020)](#known-limitations)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 > **Beta.** KeyFlow is a working early build, not finished software. It changes how your keyboard behaves, so read [Known limitations](#known-limitations) before relying on it.
@@ -65,7 +65,7 @@ Release builds are a GUI-subsystem executable, so launching `keyflow.exe` opens 
 ## Usage
 
 1. **Start KeyFlow** (right-click → *Run as administrator* if you want it to work in admin windows).
-2. **Replace shortcuts** tab — pick a category, search if you like, hit **Replace** on a row, then press the combination you want to use instead (for example `Win+Q` or `Win+Shift+S`). Press `Esc` to cancel. The row turns green, shows the new combination (**with Win+Q**) and **✕ Undo**. The old shortcut is handed the new combination, so nothing is lost: replacing *Open File Explorer* (`Win+E`) with `Win+Q` makes `Win+E` open Search (what `Win+Q` did natively) while `Win+Q` opens Explorer. **✕ Undo** removes both rules. As soon as a Replace is saved, focus is handed back to the window you were in before KeyFlow, so you can test the new combination on that window — replacing *Close window* (`Alt+F4`) with `Win+Q` and pressing `Win+Q` closes that previous window, not KeyFlow.
+2. **Replace shortcuts** tab — pick a category, search if you like, hit **Replace** on a row, then press the combination you want to use instead (for example `Win+Q` or `Win+Shift+S`). Press `Esc` to cancel. The row turns green, shows the new combination (**with Win+Q**) and **✕ Undo**. The old shortcut is handed the new combination, so nothing is lost: replacing *Open File Explorer* (`Win+E`) with `Win+Q` makes `Win+E` open Search (what `Win+Q` did natively) while `Win+Q` opens Explorer. **✕ Undo** removes both rules. As soon as a Replace is saved, focus is handed back to the window you were in before KeyFlow (or, if you closed it, the topmost app window behind KeyFlow), so you can test the new combination on that window — replacing *Close window* (`Alt+F4`) with `Win+Q` and pressing `Win+Q` closes that other window, not KeyFlow.
 3. **Custom keys** tab — click **Click, then press keys**, press your combination, choose the action type, type the value (not needed for *Toggle*), then **+ Add hotkey**. If that combination already has a rule, it is overwritten (a confirmation line says so).
 4. **Pause / Resume** in the top-right toggles everything on and off.
 
@@ -101,7 +101,7 @@ Example: add a custom hotkey `Ctrl+Alt+G` with action **URL** and value `https:/
 - **Clean modifiers before an action.** Modifiers you are still holding when a rule fires are released with a synthetic key-up before the action's keys are sent, so `Alt+F9 → Ctrl+T` reaches the app as `Ctrl+T`, not `Alt+Ctrl+T`. The physical key-up of such a modifier is swallowed (the OS already saw it go up). KeyFlow matches rules against the modifiers it tracks physically, so keeping the modifier held still triggers the rule again.
 - **Capture goes through the hook.** *Replace* and *Click, then press keys* ask the hook for the next combination instead of reading egui key events — egui never reports the Win key on Windows. `Esc` cancels. (A fallback that reads egui key events only exists for the case where the hook could not be installed.)
 - **The hook works while KeyFlow itself is in front.** egui's windowing layer (winit) registers the process for Raw Input device notifications the moment its event loop starts. On Windows 11 that makes the system bypass low-level keyboard hooks for keys typed into a window of the registering process — so while KeyFlow's own window was in front (exactly the situation right after clicking **Replace**), the hook never saw `Win+Q`, Windows ran its own Search shortcut, and the capture never completed. KeyFlow uses no raw input device events, so it removes that registration on startup and on its first frame. With the hook seeing every key again, the Windows shortcut is swallowed while the capture is armed (and while a rule uses it).
-- **KeyFlow never sends its own actions to itself.** A rule's `Keys`/`Text` action goes to the window in front; if that is KeyFlow (for example the first `Win+Q` right after replacing *Close window* `Alt+F4`), KeyFlow hands focus back to the last other window you had and waits briefly for the switch before sending the keys.
+- **KeyFlow never sends its own actions to itself.** A rule's `Keys`/`Text` action goes to the window in front; if that is KeyFlow (for example the first `Win+Q` right after replacing *Close window* `Alt+F4`), KeyFlow hands focus back to the last other app window you had — or the topmost app window behind it if that one is gone — and waits briefly for the switch before sending the keys. Start, Search, the desktop and other shell windows are never chosen as the target, and if no other app window can take focus the action is dropped instead of hitting KeyFlow.
 - **Single source of truth** — `AppState { rules, enabled, replaces }` lives in an `Arc<RwLock<…>>` (`parking_lot`) shared by the hook thread and the egui UI, so edits apply instantly. Rules are cloned out before an action runs, so the hook callback never blocks on a lock held by the UI; saving to disk happens on a snapshot after the lock is released, so a slow save can never stall the hook. `replaces` records which catalog shortcut was swapped with which combination, so **Replace shortcuts** shows the right row as *Replaced* and **✕ Undo** knows both rules it wrote (`Win+Q → Win+E` and `Win+E → Win+Q`).
 - **Combo strings** accept `Ctrl`/`Control`, `Alt`, `Shift`, `Win`/`Super`/`Meta`, `A–Z`, `0–9`, `F1–F24` and named keys (`Space`, `Enter`, `Tab`, `Esc`, `Backspace`, arrows, `Home`, `End`, `PgUp`, `PgDn`, `Insert`, `Delete`, `PrintScreen`, `Plus`/`Equal`, `Minus`, `Comma`, `Period`/`Dot`, `Slash`, `Backslash`, `Semicolon`, `Quote`, `Backquote`/`Grave`, `LBracket`, `RBracket`, `CapsLock`, `NumLock`, `ScrollLock`, `Pause`).
 - **Matching is exact** — a rule fires only when the currently held modifiers equal the rule's modifiers (e.g. a rule on `Ctrl+K` won't fire on `Ctrl+Shift+K`, and a rule on `Win+E` won't fire on `Win+Shift+E`).
@@ -158,7 +158,7 @@ The `[[replaces]]` entries are optional (older config files without them load fi
 KeyFlow keeps itself up to date from this repository's GitHub releases.
 
 - **On startup** a worker thread asks `https://github.com/jawadCircuit/KeyFlow/releases/latest` for the newest release tag (it follows GitHub's redirect to `/releases/tag/<tag>`; no GitHub API key or account is involved, and nothing about you is sent — just a plain HTTPS GET). The request is made with Windows' built-in WinHTTP, so there are no extra network libraries or DLLs to ship.
-- **The button** in the header is small and quiet: it reads **Check for updates**, or **Checking…** while the request is in flight. When you're already current, hovering it says *You're on the latest version (v0.6.4)*.
+- **The button** in the header is small and quiet: it reads **Check for updates**, or **Checking…** while the request is in flight. When you're already current, hovering it says *You're on the latest version (v0.6.5)*.
 - **When a newer version exists** the button changes to **Update to vX.Y.Z** (with a **Notes** button beside it that opens the release page). Clicking it:
   1. downloads `keyflow.exe` from the release asset (with a live *Updating… 42 %* progress readout);
   2. sanity-checks that the download really is a Windows executable;
@@ -175,7 +175,7 @@ KeyFlow/
 │  ├─ main.rs      rule engine, Win-key-aware hook state machine, input synthesis, config,
 │  │               egui UI, unit tests (`cargo test`)
 │  └─ update.rs    self-updater: GitHub release check over WinHTTP, download, exe swap, restart
-├─ Cargo.toml      keyflow 0.6.4 · Rust 2024 · egui/eframe 0.31 · windows 0.59 · serde + toml · parking_lot · once_cell
+├─ Cargo.toml      keyflow 0.6.5 · Rust 2024 · egui/eframe 0.31 · windows 0.59 · serde + toml · parking_lot · once_cell
 ├─ LICENSE         MIT
 └─ README.md
 ```
@@ -211,6 +211,11 @@ KeyFlow runs in user mode and plays by Windows' rules — some things are simply
 - [ ] Clean up the compiler warnings and split `main.rs` into modules
 
 ## Changelog
+
+### v0.6.5 — the focus hand-back after Replace can no longer land on Start, Search or nowhere
+
+- **Fixed: KeyFlow closed itself on the first `Win+Q` after replacing *Close window* (`Alt+F4`) when the remembered previous window was gone (for example, you had just closed it with that very shortcut).** v0.6.4 handed focus back to the last foreign window blindly. If that window had been closed in the meantime, `SetForegroundWindow` failed silently and focus fell to the desktop/Start/Search (cloaked shell windows), which KeyFlow did not recognise as "not me" — so the rule's `Alt+F4` still reached KeyFlow's own window. KeyFlow now only remembers and targets real app windows (another process, visible, not cloaked, unowned, has a title, not a shell/desktop/taskbar class), falls back to the topmost app window behind KeyFlow when the remembered one is unusable, and verifies that the foreground really moved (up to three candidates). If no other app window can take focus, the `Keys`/`Text` action is dropped rather than sent to KeyFlow.
+- Verified with the real executable and mouse/keyboard input: after saving `Win+Q → Alt+F4` and closing the previous window (Notepad) with `Win+Q`, focus returns to the next app window, a second `Win+Q` closes that window while KeyFlow stays running, and with no other window open nothing is sent to KeyFlow. `cargo test`: 28 passing.
 
 ### v0.6.4 — Replace works while KeyFlow is in front
 

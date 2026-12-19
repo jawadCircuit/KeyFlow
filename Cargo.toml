@@ -1,6 +1,6 @@
 [package]
 name = "keyflow"
-version = "0.6.4"
+version = "0.6.5"
 edition = "2024"
 
 [dependencies]
@@ -9,6 +9,7 @@ eframe = "0.31"
 windows = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
+    "Win32_Graphics_Dwm",
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
