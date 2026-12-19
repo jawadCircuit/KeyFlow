@@ -508,11 +508,43 @@ unsafe fn shell_execute(file: PCWSTR) -> isize {
     }
 }
 
+/// Resolve a `Run` value before handing it to the shell. A full path (or a URL, or a
+/// program on PATH such as `notepad`) is passed through, but people type plain names like
+/// `keyflow` in the Custom keys tab — and the shell only searches PATH, never the folder
+/// keyflow.exe lives in. So a bare name is first looked up next to keyflow.exe:
+/// `keyflow` -> `<keyflow folder>\keyflow.exe`, `notes.txt` -> `<keyflow folder>\notes.txt`.
+fn resolve_program(target: &str) -> String {
+    let name = target.trim().trim_matches('"');
+    if name.is_empty() || name.contains('\\') || name.contains('/') || name.contains(':') {
+        return name.to_string();
+    }
+    if let Some(dir) = current_exe_path().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        let direct = dir.join(name);
+        if direct.is_file() {
+            return direct.to_string_lossy().into_owned();
+        }
+        if !name.contains('.') {
+            let with_exe = dir.join(format!("{name}.exe"));
+            if with_exe.is_file() {
+                return with_exe.to_string_lossy().into_owned();
+            }
+        }
+    }
+    name.to_string()
+}
+
 fn execute_action(action: &RuleAction) {
     match action {
         RuleAction::Keys(combo) => send_chord(combo),
         RuleAction::Text(text) => send_text(text),
-        RuleAction::Run(target) | RuleAction::Url(target) => {
+        RuleAction::Run(target) => {
+            let resolved = resolve_program(target);
+            let rc = shell_open(&resolved);
+            if rc <= 32 {
+                log_line(&format!("ShellExecuteW failed for {target:?} (resolved to {resolved:?}, code {rc})"));
+            }
+        }
+        RuleAction::Url(target) => {
             let rc = shell_open(target);
             if rc <= 32 {
                 log_line(&format!("ShellExecuteW failed for {target:?} (code {rc})"));
@@ -2767,6 +2799,26 @@ mod tests {
         assert!(!autostart_matches(r#""C:\KeyFlow\KeyFlow.exe""#, exe));
         assert!(!autostart_matches("", exe));
         assert!(autostart_matches(r#"  "C:\Users\jawad\Downloads\keyflow.exe"  "#, exe));
+    }
+
+    #[test]
+    fn bare_run_names_are_looked_up_next_to_keyflow() {
+        // A full path, a URL or a name with an extension is passed through unchanged.
+        assert_eq!(resolve_program(r"C:\Tools\app.exe"), r"C:\Tools\app.exe");
+        assert_eq!(resolve_program("https://example.com"), "https://example.com");
+        assert_eq!(resolve_program("  notepad  "), "notepad");
+        // A plain name that exists next to keyflow.exe resolves to that file.
+        let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let probe = dir.join("kf_resolve_probe.exe");
+        std::fs::write(&probe, b"MZ").unwrap();
+        let expected = probe.to_string_lossy().into_owned();
+        let got = resolve_program("kf_resolve_probe");
+        let got_exe = resolve_program("kf_resolve_probe.exe");
+        let _ = std::fs::remove_file(&probe);
+        assert_eq!(got, expected);
+        assert_eq!(got_exe, expected);
+        // ... and a name that is not there stays as typed (the shell may still find it on PATH).
+        assert_eq!(resolve_program("definitely_not_next_to_keyflow"), "definitely_not_next_to_keyflow");
     }
 
     #[test]
