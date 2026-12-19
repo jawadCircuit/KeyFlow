@@ -482,6 +482,21 @@ fn find_rule_by_action(rules: &[Rule], action: &RuleAction) -> Option<usize> {
     rules.iter().position(|r| r.action == *action)
 }
 
+/// Add `rule`, or overwrite the existing rule that uses the same trigger (vk + mods).
+/// Returns true when an existing rule was overridden.
+fn upsert_rule(rules: &mut Vec<Rule>, rule: Rule) -> bool {
+    match find_rule_for(rules, rule.vk, rule.mods) {
+        Some(idx) => {
+            rules[idx] = rule;
+            true
+        }
+        None => {
+            rules.push(rule);
+            false
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 //  Keyboard hook (WH_KEYBOARD_LL)
 // ---------------------------------------------------------------------------
@@ -833,6 +848,8 @@ struct KeyFlowApp {
     hotkey_mods: u16,
     custom_type: usize,
     custom_value: String,
+    /// Feedback line under the "Add new hotkey" form (e.g. "Overwrote Win+Q").
+    notice: Option<String>,
 }
 
 impl Default for KeyFlowApp {
@@ -848,6 +865,7 @@ impl Default for KeyFlowApp {
             hotkey_mods: 0,
             custom_type: 0,
             custom_value: String::new(),
+            notice: None,
         }
     }
 }
@@ -1154,32 +1172,40 @@ impl KeyFlowApp {
 
             if ui.button("+ Add hotkey").clicked() {
                 if self.hotkey_vk == 0 {
-                    return;
+                    self.notice = Some("Pick a hotkey first: click the button above, then press your keys.".to_string());
+                } else if self.custom_type != 4 && self.custom_value.trim().is_empty() {
+                    self.notice = Some("Enter a value for the action first.".to_string());
+                } else {
+                    let action = match self.custom_type {
+                        0 => RuleAction::Text(self.custom_value.trim().to_string()),
+                        1 => RuleAction::Keys(self.custom_value.trim().to_string()),
+                        2 => RuleAction::Run(self.custom_value.trim().to_string()),
+                        3 => RuleAction::Url(self.custom_value.trim().to_string()),
+                        _ => RuleAction::Toggle,
+                    };
+                    let label = combo_to_string(self.hotkey_vk, self.hotkey_mods);
+                    let rule = Rule {
+                        vk: self.hotkey_vk,
+                        mods: self.hotkey_mods,
+                        action,
+                    };
+                    let mut st = HOOK_STATE.write();
+                    // A trigger can only have one rule: assigning a combination that is
+                    // already in the list overrides it instead of being silently ignored.
+                    let overridden = upsert_rule(&mut st.rules, rule);
+                    save_rules(&st);
+                    self.notice = Some(if overridden {
+                        format!("Overwrote the existing {label} hotkey.")
+                    } else {
+                        format!("Added {label}.")
+                    });
+                    self.hotkey_vk = 0;
+                    self.hotkey_mods = 0;
+                    self.custom_value.clear();
                 }
-                if self.custom_type != 4 && self.custom_value.trim().is_empty() {
-                    return;
-                }
-                let action = match self.custom_type {
-                    0 => RuleAction::Text(self.custom_value.trim().to_string()),
-                    1 => RuleAction::Keys(self.custom_value.trim().to_string()),
-                    2 => RuleAction::Run(self.custom_value.trim().to_string()),
-                    3 => RuleAction::Url(self.custom_value.trim().to_string()),
-                    _ => RuleAction::Toggle,
-                };
-                if find_rule_for(&HOOK_STATE.read().rules, self.hotkey_vk, self.hotkey_mods).is_some() {
-                    return;
-                }
-                let rule = Rule {
-                    vk: self.hotkey_vk,
-                    mods: self.hotkey_mods,
-                    action,
-                };
-                let mut st = HOOK_STATE.write();
-                st.rules.push(rule);
-                save_rules(&st);
-                self.hotkey_vk = 0;
-                self.hotkey_mods = 0;
-                self.custom_value.clear();
+            }
+            if let Some(msg) = &self.notice {
+                ui.label(egui::RichText::new(msg).color(egui::Color32::from_rgb(140, 200, 140)));
             }
         });
 
@@ -1544,5 +1570,20 @@ mod tests {
         let got = c.on_key(0x78, true, &i);
         assert_eq!(got, vec![Action::Fire(rules[0].clone())]);
         assert_eq!(c.mods & M_CTRL, M_CTRL);
+    }
+
+    #[test]
+    fn adding_a_hotkey_overrides_the_existing_trigger() {
+        let mut rules = vec![rule(M_WIN, 0x58, keys("Alt+F4"))]; // Win+X -> Alt+F4
+        // Same trigger, new action: the old rule is replaced, not duplicated or ignored.
+        let replaced = upsert_rule(&mut rules, rule(M_WIN, 0x58, RuleAction::Toggle));
+        assert!(replaced);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].action, RuleAction::Toggle);
+        // A trigger that is free is simply added.
+        let replaced = upsert_rule(&mut rules, rule(M_ALT, 0x73, keys("Win+S"))); // Alt+F4 -> Win+S
+        assert!(!replaced);
+        assert_eq!(rules.len(), 2);
+        assert_eq!(find_rule_for(&rules, 0x73, M_ALT), Some(1));
     }
 }
