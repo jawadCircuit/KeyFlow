@@ -1349,10 +1349,10 @@ struct KeyFlowApp {
     /// "Start with Windows" toggle state, read from the Run key at startup and changed only
     /// by the checkbox in the header.
     autostart: bool,
-    /// Frames left until the window is hidden for a `--minimized` (start with Windows) launch.
-    /// eframe always shows the window after its first painted frame, so the hide happens on
-    /// the following frame.
-    hide_on_start: u8,
+    /// Frames left before a window created on demand (opened from the tray after a quiet
+    /// `--minimized` start) is brought to the front. eframe shows the window itself after its
+    /// first painted frame, so the raise happens on the frame after that.
+    raise_on_frame: u8,
 }
 
 impl Default for KeyFlowApp {
@@ -1371,7 +1371,7 @@ impl Default for KeyFlowApp {
             notice: None,
             raw_input_released: false,
             autostart: autostart_enabled(),
-            hide_on_start: if std::env::args().skip(1).any(|a| a == MINIMIZED_ARG) { 2 } else { 0 },
+            raise_on_frame: 0,
         }
     }
 }
@@ -1379,14 +1379,18 @@ impl Default for KeyFlowApp {
 impl KeyFlowApp {
     /// Called once when the egui context exists: wire UI wake-ups for the updater and
     /// silently check GitHub for a newer release in the background.
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    /// `raise_window` is true when the GUI was created on demand (the user clicked the tray
+    /// icon during a quiet `--minimized` start), so the new window should come to the front.
+    fn new(cc: &eframe::CreationContext<'_>, raise_window: bool) -> Self {
         let ctx = cc.egui_ctx.clone();
         update::set_notify(move || ctx.request_repaint());
         update::check_in_background();
         // Do not wait for the first frame: the keyboard hook must see keys while KeyFlow is
         // in front (clicking Replace makes KeyFlow the foreground window).
         release_raw_input_registration();
-        Self::default()
+        let mut app = Self::default();
+        app.raise_on_frame = if raise_window { 2 } else { 0 };
+        app
     }
 
     /// The small update button. It quietly sits in the header as "Check for updates";
@@ -1841,13 +1845,14 @@ impl eframe::App for KeyFlowApp {
             self.raw_input_released = true;
             release_raw_input_registration();
         }
-        // Launched by Windows at sign-in (`--minimized`): stay in the notification area with
-        // no window on the desktop. eframe shows the window after its first painted frame, so
-        // wait one frame and then hide it.
-        if self.hide_on_start > 0 {
-            self.hide_on_start -= 1;
-            if self.hide_on_start == 0 {
-                hide_main_window();
+        // Window created on demand after a quiet `--minimized` start: eframe shows it itself
+        // after its first painted frame, so bring it to the front on the frame after that.
+        if self.raise_on_frame > 0 {
+            self.raise_on_frame -= 1;
+            if self.raise_on_frame == 0 {
+                show_main_window();
+            } else {
+                ctx.request_repaint();
             }
         }
         self.ui(ctx, _frame);
@@ -2106,6 +2111,9 @@ fn set_autostart(on: bool) -> Result<(), String> {
 /// Hidden tray window, so the UI thread can show the one-time "still running" notice.
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static HIDE_NOTICE_SHOWN: AtomicBool = AtomicBool::new(false);
+/// Auto-reset event signalled when the window is wanted while KeyFlow runs tray-only (a
+/// quiet `--minimized` start, no GUI yet). The main thread waits on it, then creates the GUI.
+static GUI_OPEN_EVENT: AtomicIsize = AtomicIsize::new(0);
 
 const WM_TRAY_ICON: u32 = WM_APP + 0x20;
 const TRAY_CMD_OPEN: usize = 1;
@@ -2147,8 +2155,17 @@ fn main_window_hwnd() -> Option<HWND> {
 /// This is done with plain Win32 calls (not an egui viewport command) because egui only runs
 /// its update loop while the window is visible: a repaint request for a hidden window never
 /// reaches `update()`, so the tray could not wake it that way.
+///
+/// During a quiet `--minimized` start there is no window yet: the request is passed to the
+/// main thread through `GUI_OPEN_EVENT`, which creates the GUI on demand.
 fn show_main_window() {
     let Some(hwnd) = main_window_hwnd() else {
+        let raw = GUI_OPEN_EVENT.load(Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                let _ = SetEvent(HANDLE(raw as *mut core::ffi::c_void));
+            }
+        }
         return;
     };
     unsafe {
@@ -2157,6 +2174,9 @@ fn show_main_window() {
         } else {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
+        // The user just clicked the tray icon (or launched KeyFlow again), so the window
+        // should come to the front; this is the same grant the second-instance launch uses.
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let _ = SetForegroundWindow(hwnd);
     }
 }
@@ -2417,6 +2437,22 @@ fn claim_single_instance() -> bool {
 //  Main
 // ---------------------------------------------------------------------------
 
+/// Start the egui/eframe GUI on the main thread. Must run on the main thread (winit creates
+/// the window there). `raise_window` brings a window created on demand to the front.
+fn run_gui(raise_window: bool) -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([900.0, 680.0])
+            .with_min_inner_size([620.0, 460.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "KeyFlow",
+        options,
+        Box::new(move |cc| Ok(Box::new(KeyFlowApp::new(cc, raise_window)))),
+    )
+}
+
 fn main() -> eframe::Result {
     if !claim_single_instance() {
         // Another KeyFlow (same folder) is already running and was just asked to show itself.
@@ -2431,11 +2467,25 @@ fn main() -> eframe::Result {
     // Remove keyflow.exe.old left behind by an earlier self-update.
     update::cleanup_old_exe();
 
-    // Started by Windows at sign-in (`--minimized`): stay in the notification area without
-    // opening the window, so nothing pops up on the desktop at boot.
-    let start_hidden = std::env::args().skip(1).any(|a| a == MINIMIZED_ARG);
+    // Started by Windows at sign-in (`--minimized`): run tray-only. The hook and the tray icon
+    // are up in milliseconds; the GUI (window + GPU context) is only created later, when the
+    // window is actually wanted — tray click, Open KeyFlow, or launching KeyFlow again. No
+    // window is ever created at boot, so nothing pops up and nothing slow runs at sign-in.
+    let quiet_start = std::env::args().skip(1).any(|a| a == MINIMIZED_ARG);
     // Keep the startup entry in its current form (with `--minimized`) if it points at us.
     upgrade_autostart_entry();
+
+    // Event that asks the main thread to create the window on demand. If it cannot be created
+    // (practically never), fall back to starting the GUI normally rather than never showing it.
+    let mut open_event: Option<HANDLE> = None;
+    if quiet_start {
+        unsafe {
+            if let Ok(event) = CreateEventW(None, false, false, None) {
+                GUI_OPEN_EVENT.store(event.0 as isize, Ordering::SeqCst);
+                open_event = Some(event);
+            }
+        }
+    }
 
     thread::spawn(move || {
         hook_thread();
@@ -2448,18 +2498,15 @@ fn main() -> eframe::Result {
         spawn_trace_writer();
     }
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 680.0])
-            .with_min_inner_size([620.0, 460.0])
-            .with_visible(!start_hidden),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "KeyFlow",
-        options,
-        Box::new(|cc| Ok(Box::new(KeyFlowApp::new(cc)))),
-    )
+    if let Some(event) = open_event {
+        // Tray-only until the window is asked for. The hook and tray live on their own
+        // threads; the GUI has to be created on this (the main) thread, so block here.
+        unsafe {
+            WaitForSingleObject(event, u32::MAX);
+        }
+        return run_gui(true);
+    }
+    run_gui(false)
 }
 
 #[cfg(test)]

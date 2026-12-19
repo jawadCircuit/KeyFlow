@@ -4,7 +4,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-edition%202024-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](#requirements)
-[![Status](https://img.shields.io/badge/status-beta%20%C2%B7%20v0.6.9-e0a020)](#known-limitations)
+[![Status](https://img.shields.io/badge/status-beta%20%C2%B7%20v0.6.11-e0a020)](#known-limitations)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 > **Beta.** KeyFlow is a working early build, not finished software. It changes how your keyboard behaves, so read [Known limitations](#known-limitations) before relying on it.
@@ -37,7 +37,7 @@ No drivers, no registry hacks, no background service. One executable and one `ke
 - **One-click updates** — KeyFlow checks for a newer release in the background when it starts. If there is one, a small **Update to vX.Y.Z** button appears in the header: one click downloads the new `keyflow.exe`, swaps it in and restarts. Nothing is installed unless you press it. See [Updates](#updates).
 - **Pause / Resume** — one button in the header, or a Toggle hotkey, suspends all rules without closing KeyFlow.
 - **Stays running in the notification area** — closing the KeyFlow window hides it to the tray icon instead of quitting, so your hotkeys (Replace and Custom alike) keep working. Left-click the tray icon to reopen the window; right-click it for **Open KeyFlow** / **Quit KeyFlow**. Only **Quit KeyFlow** ends the process and stops the rules. Launching `keyflow.exe` again while it's already running just brings the existing window back.
-- **Start with Windows** — a checkbox in the header registers (or removes) KeyFlow in Windows' per-user startup list (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` as `"<path>\keyflow.exe" --minimized`). After every reboot or sign-in KeyFlow starts **silently in the notification area — no window opens** — with your rules already active; left-click the tray icon whenever you want the window. No administrator rights are needed, and the checkbox reflects what Windows actually has on the next start.
+- **Start with Windows** — a checkbox in the header registers (or removes) KeyFlow in Windows' per-user startup list (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` as `"<path>\keyflow.exe" --minimized`). After every reboot or sign-in KeyFlow starts **tray-only**: only the keyboard hook and the tray icon start — no window and no GUI is created at all — so your rules are active within moments; the window itself is created the first time you left-click the tray icon (or launch KeyFlow again). No administrator rights are needed, and the checkbox reflects what Windows actually has on the next start.
 - **No feedback loops** — keys injected by KeyFlow are flagged (`LLKHF_INJECTED`) and ignored by the hook, so a rule can never trigger itself.
 
 ## Requirements
@@ -71,7 +71,7 @@ Release builds are a GUI-subsystem executable, so launching `keyflow.exe` opens 
 3. **Custom keys** tab — click **Click, then press keys**, press your combination, choose the action type, type the value (not needed for *Toggle*), then **+ Add hotkey**. If that combination already has a rule, it is overwritten (a confirmation line says so).
 4. **Pause / Resume** in the top-right toggles everything on and off.
 5. **Closing the window** (the X button or Alt+F4 on KeyFlow) hides KeyFlow to the notification area; your rules keep running. Click the tray icon to bring the window back, or right-click it and choose **Quit KeyFlow** to really exit and release the keyboard hook.
-6. **Start with Windows** (checkbox in the header) — tick it once and KeyFlow launches by itself every time you sign in to Windows, **starting hidden in the tray**: no window pops up, only the tray icon appears, and your hotkeys work right away. Left-click the tray icon when you want the window. Untick it to remove the startup entry again. It is per-user and needs no administrator rights. Your rules are already saved automatically in `keyflow.toml` next to the exe, so the same rules are active on every launch. (You can also start it hidden by hand with `keyflow.exe --minimized`.)
+6. **Start with Windows** (checkbox in the header) — tick it once and KeyFlow launches by itself every time you sign in to Windows in **tray-only mode**: only the keyboard hook and the tray icon start, no window is created and nothing slow runs at boot, and your hotkeys work within moments. Left-click the tray icon when you want the window — it is created on demand then (the first open after sign-in takes a fraction of a second longer). Closing the window hides it back to the tray. Untick it to remove the startup entry again. It is per-user and needs no administrator rights. Your rules are already saved automatically in `keyflow.toml` next to the exe, so the same rules are active on every launch. (You can also start KeyFlow tray-only by hand with `keyflow.exe --minimized`; launching it normally always opens the window straight away.)
 
 While a hotkey is being captured, the keys you press are swallowed — the combination is recorded and nothing else happens. Assigning `Win+E` does not open Explorer on the way, and assigning `Win+L` does not lock the PC.
 
@@ -162,7 +162,7 @@ The `[[replaces]]` entries are optional (older config files without them load fi
 KeyFlow keeps itself up to date from this repository's GitHub releases.
 
 - **On startup** a worker thread asks `https://github.com/jawadCircuit/KeyFlow/releases/latest` for the newest release tag (it follows GitHub's redirect to `/releases/tag/<tag>`; no GitHub API key or account is involved, and nothing about you is sent — just a plain HTTPS GET). The request is made with Windows' built-in WinHTTP, so there are no extra network libraries or DLLs to ship.
-- **The button** in the header is small and quiet: it reads **Check for updates**, or **Checking…** while the request is in flight. When you're already current, hovering it says *You're on the latest version (v0.6.9)*.
+- **The button** in the header is small and quiet: it reads **Check for updates**, or **Checking…** while the request is in flight. When you're already current, hovering it says *You're on the latest version (v0.6.11)*.
 - **When a newer version exists** the button changes to **Update to vX.Y.Z** (with a **Notes** button beside it that opens the release page). Clicking it:
   1. downloads `keyflow.exe` from the release asset (with a live *Updating… 42 %* progress readout);
   2. sanity-checks that the download really is a Windows executable;
@@ -179,7 +179,7 @@ KeyFlow/
 │  ├─ main.rs      rule engine, Win-key-aware hook state machine, input synthesis, config,
 │  │               egui UI, unit tests (`cargo test`)
 │  └─ update.rs    self-updater: GitHub release check over WinHTTP, download, exe swap, restart
-├─ Cargo.toml      keyflow 0.6.9 · Rust 2024 · egui/eframe 0.31 · windows 0.59 · serde + toml · parking_lot · once_cell
+├─ Cargo.toml      keyflow 0.6.11 · Rust 2024 · egui/eframe 0.31 · windows 0.59 · serde + toml · parking_lot · once_cell
 ├─ LICENSE         MIT
 └─ README.md
 ```
@@ -216,6 +216,13 @@ KeyFlow runs in user mode and plays by Windows' rules — some things are simply
 - [ ] Clean up the compiler warnings and split `main.rs` into modules
 
 ## Changelog
+
+### v0.6.11 — Tray-only startup: the window is created on demand
+
+- **`--minimized` (Start with Windows) no longer starts the GUI at sign-in.** Previously it still created the egui window and GPU context and painted two frames just to hide them — that graphics initialisation was almost all of the startup cost, and the window briefly flashed. Now a `--minimized` launch runs **tray-only**: the keyboard hook and the tray icon start on plain Win32 in milliseconds, the main thread waits on an event, and no window exists at all until the window is actually wanted.
+- **The GUI is created on demand** the first time you left-click the tray icon, pick **Open KeyFlow**, or launch KeyFlow again while the tray-only instance is running. From then on it behaves exactly as before: close hides to the tray, the tray brings it back, rules and `keyflow.toml` are the same. Normal launches (double-click / Start menu) still open the window immediately.
+- If the on-demand event can't be created (practically never), KeyFlow falls back to starting the GUI normally so the window can never become unreachable.
+- Verified with the real debug build: quiet start has **no** KeyFlow window (tray window + hook only); a custom rule (`F9 → Win+E`) fires while no GUI exists; tray left-click creates the window (visible, responsive, titled KeyFlow); close hides it, a second tray click shows it; tray Quit exits both before and after the GUI was created; a normal second launch exits and opens the hidden instance's window and brings it to the front; a normal launch opens the window straight away. `keyflow.log` stayed empty; `cargo test`: 30 passing.
 
 ### v0.6.9 — Start with Windows starts quietly in the tray (no window at boot)
 
