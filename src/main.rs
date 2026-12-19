@@ -7,12 +7,13 @@ use parking_lot::RwLock;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::thread;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod update;
@@ -187,6 +188,109 @@ fn current_mods() -> u16 {
 fn send_input(inputs: &[INPUT]) {
     unsafe {
         SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// eframe/egui's windowing layer (winit) registers every keyboard and mouse for Raw Input
+/// with RIDEV_DEVNOTIFY as soon as its event loop is created. While a window of the registering
+/// process is in the foreground, Windows bypasses every low-level keyboard hook for the keys
+/// typed into that window — including hooks owned by other processes. For KeyFlow that is
+/// fatal: the user clicks Replace (KeyFlow is now in front), presses Win+Q, the hook never sees
+/// it, and Windows runs its own shortcut (Search opens) instead of KeyFlow capturing and
+/// swapping the combination.
+/// KeyFlow uses no raw input device events, so remove winit's registration once the window
+/// exists. After that the hook sees every key even while KeyFlow itself is the foreground
+/// window, and can swallow the Windows shortcut before it fires.
+fn release_raw_input_registration() {
+    let devices = [
+        RAWINPUTDEVICE {
+            usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+            usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
+            dwFlags: RIDEV_REMOVE,
+            hwndTarget: HWND(std::ptr::null_mut()),
+        },
+        RAWINPUTDEVICE {
+            usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+            usUsage: 0x06,     // HID_USAGE_GENERIC_KEYBOARD
+            dwFlags: RIDEV_REMOVE,
+            hwndTarget: HWND(std::ptr::null_mut()),
+        },
+    ];
+    unsafe {
+        let _ = RegisterRawInputDevices(&devices, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+    }
+}
+
+/// HWND of the most recent foreground window that did not belong to KeyFlow. Used to hand
+/// focus back to the user's previous window after a Replace captures its combination, so
+/// that testing the new combo acts on that window and not on KeyFlow itself (replacing
+/// "Close window" Alt+F4 with Win+Q would otherwise make the very first Win+Q close KeyFlow),
+/// and to retarget key/text actions when KeyFlow is still the window in front.
+static LAST_FOREIGN_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
+
+/// Polls the foreground window so KeyFlow always knows which other window the user came from.
+fn track_foreign_foreground() {
+    let me = std::process::id();
+    thread::spawn(move || loop {
+        thread::sleep(std::time::Duration::from_millis(40));
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                continue;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0 && pid != me && IsWindow(Some(hwnd)).as_bool() {
+                LAST_FOREIGN_FOREGROUND.store(hwnd.0 as isize, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+/// True when the window in front belongs to KeyFlow itself.
+fn keyflow_is_foreground() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid == std::process::id()
+    }
+}
+
+/// If KeyFlow is the window in front, give focus back to the last other window the user had.
+fn hand_focus_back_to_previous_window() {
+    if !keyflow_is_foreground() {
+        return;
+    }
+    let prev = LAST_FOREIGN_FOREGROUND.load(Ordering::Relaxed);
+    if prev == 0 {
+        return;
+    }
+    let hwnd = HWND(prev as *mut core::ffi::c_void);
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() {
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+/// KeyFlow must never be the target of its own key/text action. Called right before the keys
+/// of a rule are synthesized: if KeyFlow is still in front, hand focus back to the previous
+/// window and give Windows a moment to switch before the keys go out.
+fn retarget_if_self_in_front() {
+    if !keyflow_is_foreground() {
+        return;
+    }
+    hand_focus_back_to_previous_window();
+    // Keep the wait short: this runs inside the keyboard hook callback.
+    for _ in 0..10 {
+        if !keyflow_is_foreground() {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -860,6 +964,11 @@ fn dispatch_key(vk: u16, down: bool) -> bool {
                     if !ups.is_empty() {
                         send_input(&ups);
                     }
+                    // Keys/Text go to whatever window is in front; never let that be KeyFlow's
+                    // own window (after a Replace on "Close window", Win+Q sends Alt+F4).
+                    if matches!(rule.action, RuleAction::Keys(_) | RuleAction::Text(_)) {
+                        retarget_if_self_in_front();
+                    }
                     execute_action(&rule.action);
                     if matches!(rule.action, RuleAction::Toggle) {
                         let mut st = HOOK_STATE.write();
@@ -1134,6 +1243,9 @@ struct KeyFlowApp {
     custom_value: String,
     /// Feedback line under the "Add new hotkey" form (e.g. "Overwrote Win+Q").
     notice: Option<String>,
+    /// Set once winit's raw input registration has been removed (see
+    /// `release_raw_input_registration`). Re-applied on the first frame after the window exists.
+    raw_input_released: bool,
 }
 
 impl Default for KeyFlowApp {
@@ -1150,6 +1262,7 @@ impl Default for KeyFlowApp {
             custom_type: 0,
             custom_value: String::new(),
             notice: None,
+            raw_input_released: false,
         }
     }
 }
@@ -1161,6 +1274,9 @@ impl KeyFlowApp {
         let ctx = cc.egui_ctx.clone();
         update::set_notify(move || ctx.request_repaint());
         update::check_in_background();
+        // Do not wait for the first frame: the keyboard hook must see keys while KeyFlow is
+        // in front (clicking Replace makes KeyFlow the foreground window).
+        release_raw_input_registration();
         Self::default()
     }
 
@@ -1277,6 +1393,11 @@ impl KeyFlowApp {
             // A new rule should get first pick of its keys even if another remapper's hook
             // was ahead of ours when the capture started.
             refresh_hook();
+            if changed {
+                // The swap is live now. Hand focus back to the window the user came from so
+                // testing the new combination acts on that window, not on KeyFlow itself.
+                hand_focus_back_to_previous_window();
+            }
         } else {
             self.hotkey_vk = vk;
             self.hotkey_mods = mods;
@@ -1563,6 +1684,10 @@ impl KeyFlowApp {
 
 impl eframe::App for KeyFlowApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.raw_input_released {
+            self.raw_input_released = true;
+            release_raw_input_registration();
+        }
         self.ui(ctx, _frame);
 
         if !self.capturing {
@@ -1675,6 +1800,7 @@ fn main() -> eframe::Result {
     thread::spawn(move || {
         hook_thread();
     });
+    track_foreign_foreground();
 
     #[cfg(debug_assertions)]
     if test_tracing() {
@@ -2056,5 +2182,15 @@ mod tests {
         // Older config files without `replaces` still load.
         let old: AppState = toml::from_str("rules = []\nenabled = true\n").unwrap();
         assert!(old.replaces.is_empty());
+    }
+
+    #[test]
+    fn releasing_raw_input_and_reading_the_foreground_are_safe_to_call() {
+        // Called on startup and on every rule action; must never panic even when no raw input
+        // registration exists (RegisterRawInputDevices then simply reports an error).
+        release_raw_input_registration();
+        release_raw_input_registration();
+        let _ = keyflow_is_foreground();
+        hand_focus_back_to_previous_window();
     }
 }
