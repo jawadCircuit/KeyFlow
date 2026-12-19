@@ -4,7 +4,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-edition%202024-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?logo=windows&logoColor=white)](#requirements)
-[![Status](https://img.shields.io/badge/status-beta%20%C2%B7%20v0.6.5-e0a020)](#known-limitations)
+[![Status](https://img.shields.io/badge/status-beta%20%C2%B7%20v0.6.6-e0a020)](#known-limitations)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 > **Beta.** KeyFlow is a working early build, not finished software. It changes how your keyboard behaves, so read [Known limitations](#known-limitations) before relying on it.
@@ -158,7 +158,7 @@ The `[[replaces]]` entries are optional (older config files without them load fi
 KeyFlow keeps itself up to date from this repository's GitHub releases.
 
 - **On startup** a worker thread asks `https://github.com/jawadCircuit/KeyFlow/releases/latest` for the newest release tag (it follows GitHub's redirect to `/releases/tag/<tag>`; no GitHub API key or account is involved, and nothing about you is sent — just a plain HTTPS GET). The request is made with Windows' built-in WinHTTP, so there are no extra network libraries or DLLs to ship.
-- **The button** in the header is small and quiet: it reads **Check for updates**, or **Checking…** while the request is in flight. When you're already current, hovering it says *You're on the latest version (v0.6.5)*.
+- **The button** in the header is small and quiet: it reads **Check for updates**, or **Checking…** while the request is in flight. When you're already current, hovering it says *You're on the latest version (v0.6.6)*.
 - **When a newer version exists** the button changes to **Update to vX.Y.Z** (with a **Notes** button beside it that opens the release page). Clicking it:
   1. downloads `keyflow.exe` from the release asset (with a live *Updating… 42 %* progress readout);
   2. sanity-checks that the download really is a Windows executable;
@@ -175,7 +175,7 @@ KeyFlow/
 │  ├─ main.rs      rule engine, Win-key-aware hook state machine, input synthesis, config,
 │  │               egui UI, unit tests (`cargo test`)
 │  └─ update.rs    self-updater: GitHub release check over WinHTTP, download, exe swap, restart
-├─ Cargo.toml      keyflow 0.6.5 · Rust 2024 · egui/eframe 0.31 · windows 0.59 · serde + toml · parking_lot · once_cell
+├─ Cargo.toml      keyflow 0.6.6 · Rust 2024 · egui/eframe 0.31 · windows 0.59 · serde + toml · parking_lot · once_cell
 ├─ LICENSE         MIT
 └─ README.md
 ```
@@ -211,6 +211,11 @@ KeyFlow runs in user mode and plays by Windows' rules — some things are simply
 - [ ] Clean up the compiler warnings and split `main.rs` into modules
 
 ## Changelog
+
+### v0.6.6 — the window no longer freezes after a Replace (or custom-hotkey) capture
+
+- **Fixed: KeyFlow stopped responding right after a Replace was registered ("it works, then crashes").** The UI polled the hook's capture result with `if let Some(..) = CAPTURED.lock().take() { … }`. The mutex guard lived for the whole `if let` block, and inside it `finish_capture()` → `stop_capture()` locks the same mutex again. `parking_lot` mutexes are not reentrant, so the UI thread deadlocked with itself. The rule and the swap were already saved to `keyflow.toml` at that point, which is why the Replace appeared to work and then the app "crashed" (no crash record — the window just stopped pumping messages). The result is now taken out of the mutex before `finish_capture()` runs.
+- Verified with the real executable: after capturing `Win+Q` on *Close window* with KeyFlow in front, the UI keeps responding, focus returns to the previous window, and the next `Win+Q` closes that window while KeyFlow stays alive and responsive. `cargo test`: 28 passing.
 
 ### v0.6.5 — the focus hand-back after Replace can no longer land on Start, Search or nowhere
 

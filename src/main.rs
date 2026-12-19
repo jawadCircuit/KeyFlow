@@ -1785,7 +1785,11 @@ impl eframe::App for KeyFlowApp {
 
         // Primary path: the keyboard hook swallows the pressed combination (Win+… included)
         // and leaves the result here. Poll for it while capturing.
-        if let Some((vk, mods)) = CAPTURED.lock().take() {
+        // Take the result out of the mutex first: the guard must be released before
+        // finish_capture() runs, because stop_capture() locks CAPTURED again and parking_lot
+        // mutexes are not reentrant (holding the guard across the call deadlocked the UI).
+        let captured = CAPTURED.lock().take();
+        if let Some((vk, mods)) = captured {
             #[cfg(debug_assertions)]
             if test_tracing() {
                 test_trace(&format!("ui captured vk=0x{vk:02X} mods=0x{mods:X}"));
